@@ -4,7 +4,7 @@ from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 here = Path(SPECPATH)
 icon = here / "ShengtaiFlightViewer.ico"
 model = here.parents[1] / "src/FirmwarePlugin/PX4/model"
-assets = [(str(file), "model") for pattern in ("*.qml", "*.mesh") for file in model.glob(pattern)]
+assets = [(str(file), "model") for pattern in ("*.qml", "*.mesh", "ground.png") for file in model.glob(pattern)]
 assets.append((str(here / "ros_attitude.py"), "."))
 assets.append((str(icon), "."))
 for package in ("PySide6", "PySide6-Addons", "PySide6-Essentials", "shiboken6",

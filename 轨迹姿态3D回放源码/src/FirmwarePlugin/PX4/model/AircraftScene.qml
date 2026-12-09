@@ -83,6 +83,33 @@ Item {
             x: scene.gridX * scene.gridStep
             z: scene.gridZ * scene.gridStep
             y: scene.positionActive ? -scene.originHeight * scene.unitsPerMetre : -108
+            Model {
+                id: ground
+                objectName: "zeroHeightGround"
+                visible: scene.positionActive
+                source: "#Rectangle"
+                eulerRotation.x: -90
+                // Keep metre-wide texture repeats aligned with world coordinates as the camera moves.
+                readonly property int metres: 2 * Math.ceil(Math.max(8,
+                    2 * scene.cameraDistance / scene.unitsPerMetre))
+                x: Math.round(grid.x / scene.unitsPerMetre) * scene.unitsPerMetre - grid.x
+                z: Math.round(grid.z / scene.unitsPerMetre) * scene.unitsPerMetre - grid.z
+                scale: Qt.vector3d(metres * scene.unitsPerMetre / 100, metres * scene.unitsPerMetre / 100, 1)
+                materials: DefaultMaterial {
+                    lighting: DefaultMaterial.NoLighting
+                    cullMode: Material.NoCulling
+                    opacity: 0.82
+                    diffuseMap: Texture {
+                        source: "ground.png"
+                        tilingModeHorizontal: Texture.Repeat
+                        tilingModeVertical: Texture.Repeat
+                        scaleU: ground.metres
+                        scaleV: ground.metres
+                        generateMipmaps: true
+                        mipFilter: Texture.Linear
+                    }
+                }
+            }
             Repeater3D {
                 model: 17
                 delegate: Model {

@@ -69,6 +69,7 @@ class FlightTrailTest(unittest.TestCase):
 
     def test_height_readout_model_and_trail_use_local_zero(self):
         grid = self.window.findChild(QObject, "referenceGrid")
+        ground = self.window.findChild(QObject, "zeroHeightGround")
         readout = self.window.findChild(QQuickItem, "positionReadout")
         row = readout.childItems()[0]
         height_text = next(item for item in row.childItems()
@@ -82,7 +83,11 @@ class FlightTrailTest(unittest.TestCase):
                 self.window.applyPosition(0, 0, down, rebase, 0)
                 self.assertEqual(height_text.property("text").split(), ["Z", "上", f"{height:.2f}"])
                 self.assertAlmostEqual((self.body.property("y") - grid.property("y")) / 155, height)
+                self.assertTrue(ground.property("visible"))
+                self.assertAlmostEqual(ground.property("scenePosition").y(), grid.property("y"))
                 self.assertAlmostEqual(self.trail.property("tip").y(), offset_up)
+        self.window.setProperty("showPosition", False)
+        self.assertFalse(ground.property("visible"))
 
     @classmethod
     def tearDownClass(cls):
