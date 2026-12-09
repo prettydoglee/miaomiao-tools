@@ -13,6 +13,15 @@ Node {
     property vector3d minimum: Qt.vector3d(0, 0, 0)
     property vector3d maximum: Qt.vector3d(0, 0, 0)
     property color stroke: "#52e5bb"
+    property bool batching: false
+    onBatchingChanged: {
+        if (batching) return
+        if (chunks.length && segmentCount % 128) {
+            const last = chunks[chunks.length - 1]
+            last.geometry.positions = last.vertices
+        }
+        tipMesh.positions = anchor !== null && tip !== null ? strip(anchor, tip) : []
+    }
 
     DefaultMaterial {
         id: ink
@@ -55,8 +64,8 @@ Node {
         if (segmentCount % 128 === 0) chunks.push(batchFactory.createObject(trail))
         const batch = chunks[chunks.length - 1]
         batch.vertices.push(...vertices)
-        batch.geometry.positions = batch.vertices
         ++segmentCount
+        if (!batching || segmentCount % 128 === 0) batch.geometry.positions = batch.vertices
         if (segmentCount % 128 === 0) batch.vertices = []
     }
     function previewPoint(p) {
@@ -78,13 +87,12 @@ Node {
             anchor = p
             return
         }
-        const vertices = strip(anchor, p)
         if (p.minus(anchor).length() >= 0.05) {
-            commit(vertices)
+            commit(strip(anchor, p))
             anchor = p
-            tipMesh.positions = []
-        } else {
-            tipMesh.positions = vertices
+            if (!batching) tipMesh.positions = []
+        } else if (!batching) {
+            tipMesh.positions = strip(anchor, p)
         }
     }
     function breakLine() {

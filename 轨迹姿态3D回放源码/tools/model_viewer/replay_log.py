@@ -1,8 +1,10 @@
 """Play measured attitude from a local flight log. Stdout is a JSON-lines stream."""
+from bisect import bisect_right
 from contextlib import closing
 import heapq
 import json
 import math
+from operator import itemgetter
 from pathlib import Path
 import sys
 import time
@@ -184,60 +186,106 @@ def emit(event):
     print(json.dumps(event, allow_nan=False, separators=(",", ":")), flush=True)
 
 
-def play(path, requested_system=0):
+def replay_events(path, requested_system=0):
+    """Yield (vehicle, seconds from its first valid pose, event) in playback order."""
     readers = {".tlog": tlog_events, ".bag": bag_events, ".ulg": ulg_events}
     reader = readers.get(path.suffix.lower())
     if reader is None or not path.is_file():
         raise ValueError("请选择已有的 .tlog、.bag 或 .ulg 文件。")
     origin = None
-    system = requested_system
-    preceding_mode = {}
-    preceding_position = {}
-    preceding_reference = {}
+    system = requested_system or None
+    preceding = {}
+    elapsed = 0.0
     for stamp, sysid, event in reader(path):
-        if system and sysid != system:
+        if (system is not None and sysid != system) or not math.isfinite(stamp):
             continue
         if event[0] == "pose":
             if not 0.5 <= math.hypot(*event[1:5]) <= 1.5:
                 continue
             event = (*event[:5], *(n if n is not None and math.isfinite(n) else None for n in event[5:8]), event[8])
         if origin is None:
-            if event[0] == "reference":
-                preceding_reference[sysid] = (stamp, event)
-                continue
-            if event[0] == "mode":
-                preceding_mode[sysid] = (stamp, event)
-                continue
-            if event[0] == "position":
-                preceding_position[sysid] = (stamp, event)
+            if event[0] != "pose":
+                preceding.setdefault(sysid, {})[event[0]] = (stamp, event)
                 continue
             system = sysid
-            origin = time.monotonic() - stamp
-            emit(["open", sysid])
-            if sysid in preceding_position:
-                pos_stamp, position = preceding_position[sysid]
-                if stamp - pos_stamp <= 2:
-                    emit((*position, max(0, stamp - pos_stamp) * 1000))
-            if sysid in preceding_reference:
-                ref_stamp, reference = preceding_reference[sysid]
-                if stamp - ref_stamp <= 2:
-                    emit(reference)
-            if sysid in preceding_mode:
-                mode_stamp, mode = preceding_mode[sysid]
-                if stamp - mode_stamp <= 4 or path.suffix.lower() == ".ulg":
-                    emit(mode)
-        delay = origin + stamp - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        emit(event)
+            origin = stamp
+            for before, sample in sorted(preceding.get(sysid, {}).values(), key=itemgetter(0)):
+                age = max(0.0, stamp - before)
+                max_age = 4 if sample[0] == "mode" else 2
+                if age <= max_age or (sample[0] == "mode" and path.suffix.lower() == ".ulg"):
+                    yield sysid, -age, sample
+            preceding.clear()
+        elapsed = max(elapsed, stamp - origin)
+        yield sysid, elapsed, event
     if origin is None:
         raise ValueError("日志中没有所选飞控可回放的实测姿态。")
+
+
+class ReplayTimeline:
+    def __init__(self, events):
+        self.paths = []
+        self.poses = []
+        self.modes = []
+        self.duration = 0.0
+        self.system = None
+        last_quaternion = -math.inf
+        for system, stamp, event in events:
+            self.system = system
+            self.duration = max(self.duration, stamp)
+            if event[0] == "pose":
+                if event[8]:
+                    last_quaternion = stamp
+                elif stamp - last_quaternion < 0.05:
+                    continue
+                self.poses.append((stamp, event))
+            elif event[0] == "mode":
+                self.modes.append((stamp, event))
+            else:
+                self.paths.append((stamp, event))
+
+    def frame(self, previous, target):
+        # Paths need all intervening points (including gaps and origin resets).
+        # Attitude and mode only need the last recorded sample at the playhead.
+        reset = previous < 0 or target < previous
+        start = -math.inf if reset else previous
+        by_time = itemgetter(0)
+        left = bisect_right(self.paths, start, key=by_time)
+        right = bisect_right(self.paths, target, key=by_time)
+        rows = self.paths[left:right]
+        for track in (self.poses, self.modes):
+            end = bisect_right(track, target, key=by_time)
+            if end and track[end - 1][0] > start:
+                rows.append(track[end - 1])
+        return reset, rows
+
+
+def serve_timeline(path, requested_system):
+    timeline = ReplayTimeline(replay_events(path, requested_system))
+    emit(["open", timeline.system, timeline.duration])
+    for command in sys.stdin:
+        revision, previous, target = json.loads(command)
+        target = min(timeline.duration, max(0.0, target))
+        reset, rows = timeline.frame(previous, target)
+        emit(["frame", revision, target, reset, rows])
+
+
+def play(path, requested_system=0):
+    started = None
+    for sysid, stamp, event in replay_events(path, requested_system):
+        if started is None:
+            emit(["open", sysid])
+            started = time.monotonic()
+        delay = started + stamp - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        emit((*event, -stamp * 1000) if event[0] == "position" and stamp < 0 else event)
     emit(["end"])
 
 
 def main(args):
     try:
-        play(Path(args[0]), int(args[1]) if len(args) > 1 else 0)
+        run = serve_timeline if "--indexed" in args[2:] else play
+        run(Path(args[0]), int(args[1]) if len(args) > 1 else 0)
     except Exception as error:
         emit(["error", str(error) or type(error).__name__])
         return 1

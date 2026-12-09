@@ -1,6 +1,8 @@
 """Qt adapter for the same playback worker used by the embedded QGC window."""
+import json
 from pathlib import Path
 import sys
+import time
 
 from PySide6.QtCore import QObject, QProcess, QUrl, Signal, Slot
 
@@ -24,7 +26,16 @@ class ModelLogReader(QObject):
             args = ["--replay-worker"]
         else:
             args = ["-B", "-u", str(Path(__file__).with_name("replay_log.py"))]
-        self.process.start(sys.executable, args + [url.toLocalFile(), str(system_id)])
+        self.process.start(sys.executable, args + [url.toLocalFile(), str(system_id), "--indexed"])
+
+    @Slot(result=float)
+    def clock(self):
+        return time.monotonic()
+
+    @Slot(int, float, float)
+    def requestFrame(self, revision, previous, target):
+        command = json.dumps([revision, previous, target], allow_nan=False) + "\n"
+        self.process.write(command.encode("ascii"))
 
     @Slot()
     def read_lines(self):

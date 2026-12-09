@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls.Basic as Basic
 import QtQuick.Layouts
 import QtQuick.Window
 import QtQuick.Dialogs
@@ -62,6 +63,7 @@ Window {
     property double lastSample: 0
     property double lastQuaternion: 0
     property double clockMs: 0
+    function sampleClock() { return playback.seekable ? clockMs : Date.now() }
     property bool quaternionSource: false
     property real roll: NaN
     property real pitch: NaN
@@ -70,7 +72,8 @@ Window {
     readonly property bool fresh: lastSample > 0 && clockMs - lastSample <= 2000 && !replayEnded && (replay || !inputIssue.length)
     readonly property color accent: fresh ? (replay ? "#a5befb" : "#6bdbc0") : "#efb879"
     readonly property string stateText: !replay && inputIssue.length ? inputIssue : replayEnded ? "回放结束" :
-        !lastSample ? "等待姿态" : !fresh ? "姿态中断 · 画面冻结" : replay ? "日志回放" : "姿态更新中"
+        playback.seekable && !playback.playing ? "回放已暂停" : !lastSample ? "等待姿态" :
+        !fresh ? "姿态中断 · 画面冻结" : replay ? "日志回放" : "姿态更新中"
     property quaternion sceneRotation: Qt.quaternion(1, 0, 0, 0)
 
     Settings {
@@ -94,7 +97,7 @@ Window {
         modelScene.clearReference()
     }
     function applyReference(north, east, down, source, segment) {
-        const now = Date.now()
+        const now = sampleClock()
         if (![north, east, down].every(Number.isFinite)) {
             if (referenceTime) modelScene.breakReference()
             pendingReference = null
@@ -116,6 +119,7 @@ Window {
     property vector3d offsetNeu: Qt.vector3d(0, 0, 0)
     property double positionTime: 0
     property bool positionValid: false
+    property bool batchingTrails: false
     readonly property bool positionFresh: positionValid && (replay || !inputIssue.length) && clockMs - positionTime <= 2000
     readonly property string positionStatus: !positionTime ? "等待位置数据" :
         !positionValid ? "定位无效" : !positionFresh ? "位置中断" : ""
@@ -145,7 +149,7 @@ Window {
     }
     function applyPosition(north, east, down, resetOrigin, ageMs = 0) {
         if (resetOrigin) positionRebasePending = true
-        clockMs = Date.now()
+        clockMs = sampleClock()
         const sampleTime = clockMs - ageMs
         if (positionTime && sampleTime - positionTime > 2000) modelScene.breakTrail()
         positionTime = sampleTime
@@ -173,7 +177,7 @@ Window {
         if (!replay) applyAttitude(w, x, y, z, p, q, r, fromQuaternion)
     }
     function applyAttitude(w, x, y, z, p, q, r, fromQuaternion, ageMs = 0, sourceSelected = false) {
-        const now = Date.now()
+        const now = sampleClock()
         const sampleTime = now - ageMs
         const norm = Math.hypot(w, x, y, z)
         if (!isFinite(norm) || norm < 0.5 || norm > 1.5) return
@@ -199,7 +203,15 @@ Window {
         const rounded = Math.round(value * 10) / 10
         return (angle && rounded === 360 ? 0 : rounded).toFixed(1)
     }
-    Timer { interval: 200; repeat: true; running: win.visible && !win.replayEnded; onTriggered: win.clockMs = Date.now() }
+    Timer { interval: 200; repeat: true; running: win.visible && !playback.seekable && !win.replayEnded; onTriggered: win.clockMs = Date.now() }
+
+    function formatTime(seconds) {
+        const tenths = Math.floor(Math.max(0, seconds) * 10)
+        const minutes = Math.floor(tenths / 600)
+        const pad = n => String(n).padStart(2, "0")
+        const prefix = minutes >= 60 ? Math.floor(minutes / 60) + ":" + pad(minutes % 60) : pad(minutes)
+        return prefix + ":" + pad(Math.floor(tenths / 10) % 60) + "." + (tenths % 10)
+    }
 
     component Caption: Text { color: "#a0b6c0"; font.pixelSize: 13 }
     component MetricButton: AbstractButton {
@@ -283,7 +295,7 @@ Window {
                 enabled: win.lastFlightUrl.toString().length > 0
                 onClicked: win.openReplay(win.lastFlightUrl)
             }
-            ViewButton { objectName: "restartLog"; text: "重新播放"; implicitWidth: 78; visible: win.replay; onClicked: win.openReplay(win.replayFile) }
+            ViewButton { objectName: "restartLog"; text: "重新播放"; implicitWidth: 78; visible: win.replay; onClicked: playback.restart() }
             ViewButton { text: "返回实时"; implicitWidth: 78; visible: win.replay || !!playback.pending; onClicked: win.returnToLive() }
             Caption {
                 Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight
@@ -358,6 +370,7 @@ Window {
                 measuredHeight: win.positionOrigin !== null ? win.localNeu.z : NaN
                 showTrail: win.showTrail
                 showReference: win.showReference
+                batchingTrails: win.batchingTrails
             }
             Row {
                 anchors { left: parent.left; top: parent.top; margins: 18 }
@@ -409,6 +422,86 @@ Window {
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
                 text: win.positionOrigin === null ? "地面预览 · 等待局部位置" : "拖动旋转视角  ·  滚轮缩放"
+            }
+        }
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 46
+            color: "#14242e"
+            visible: playback.seekable
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 18; anchors.rightMargin: 18
+                spacing: 12
+                ViewButton {
+                    objectName: "playPause"
+                    text: playback.playing ? "暂停" : playback.ended ? "重播" : "继续"
+                    enabled: playback.duration > 0
+                    onClicked: playback.setPlaying(!playback.playing)
+                }
+                Caption { text: "回放进度" }
+                Basic.Slider {
+                    id: timeline
+                    objectName: "replaySlider"
+                    Accessible.name: "回放进度"
+                    Layout.fillWidth: true
+                    implicitHeight: 34
+                    leftPadding: 8; rightPadding: 8
+                    from: 0; to: playback.duration
+                    enabled: playback.duration > 0
+                    property bool resumeOnRelease: false
+                    property var dragReader: null
+                    onPressedChanged: {
+                        if (pressed) {
+                            dragReader = playback.active
+                            resumeOnRelease = playback.playing
+                            playback.setPlaying(false)
+                        } else if (dragReader !== null) {
+                            if (dragReader === playback.active) {
+                                playback.seek(value)
+                                if (resumeOnRelease && value < to) playback.setPlaying(true)
+                            }
+                            dragReader = null
+                        }
+                    }
+                    onMoved: if (!pressed && dragReader === null) playback.seek(value)
+                    Keys.onPressed: (event) => {
+                        switch (event.key) {
+                        case Qt.Key_Left:  playback.seek(value - 1); break
+                        case Qt.Key_Right: playback.seek(value + 1); break
+                        case Qt.Key_Home:  playback.seek(0); break
+                        case Qt.Key_End:   playback.seek(to); break
+                        default: return
+                        }
+                        event.accepted = true
+                    }
+                    Connections {
+                        target: playback
+                        function onPositionChanged() {
+                            if (!timeline.pressed) timeline.value = playback.position
+                        }
+                    }
+                    background: Rectangle {
+                        x: timeline.leftPadding; y: (timeline.height - height) / 2
+                        width: timeline.availableWidth; height: 5; radius: 2.5
+                        color: "#415664"
+                        Rectangle { width: parent.width * timeline.visualPosition; height: parent.height; radius: parent.radius; color: "#76cfcc" }
+                    }
+                    handle: Rectangle {
+                        x: timeline.leftPadding + timeline.visualPosition * (timeline.availableWidth - width)
+                        y: (timeline.height - height) / 2
+                        implicitWidth: 16; implicitHeight: 16; radius: 8
+                        color: timeline.pressed || timeline.activeFocus ? "#e8fffc" : "#9be1dc"
+                        border.color: "#234750"
+                    }
+                }
+                Text {
+                    objectName: "replayTime"
+                    text: win.formatTime(timeline.pressed ? timeline.value : playback.position) + " / " + win.formatTime(playback.duration)
+                    color: "#e3efef"; font.pixelSize: 14; font.family: "Consolas"
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
             }
         }
         Rectangle {

@@ -3,7 +3,8 @@ import sys
 
 
 def run_worker(args):
-    if sys.stdout is None:
+    indexed = "--indexed" in args[2:]
+    if sys.stdout is None or (indexed and sys.stdin is None):
         # A Windows GUI executable has no console. QProcess supplies a pipe
         # through the standard output handle even when Python has no stream.
         import ctypes
@@ -14,8 +15,12 @@ def run_worker(args):
         get_handle = ctypes.windll.kernel32.GetStdHandle
         get_handle.argtypes = [wintypes.DWORD]
         get_handle.restype = wintypes.HANDLE
-        fd = msvcrt.open_osfhandle(get_handle(-11), os.O_WRONLY | os.O_BINARY)
-        sys.stdout = os.fdopen(fd, "w", encoding="utf-8")
+        if sys.stdout is None:
+            fd = msvcrt.open_osfhandle(get_handle(-11), os.O_WRONLY | os.O_BINARY)
+            sys.stdout = os.fdopen(fd, "w", encoding="utf-8")
+        if indexed and sys.stdin is None:
+            fd = msvcrt.open_osfhandle(get_handle(-10), os.O_RDONLY | os.O_BINARY)
+            sys.stdin = os.fdopen(fd, "r", encoding="utf-8")
 
     from replay_log import main
     return main(args)

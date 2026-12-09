@@ -7,6 +7,7 @@ Item {
     property bool positionActive: false
     property bool showTrail: true
     property bool showReference: false
+    property bool batchingTrails: false
     property bool overview: false
     readonly property bool measuredExtent: showTrail && path.hasPoints
     readonly property bool referenceExtent: showReference && reference.hasPoints
@@ -133,12 +134,14 @@ Item {
         FlightTrail {
             id: path
             objectName: "flightTrail"
+            batching: scene.batchingTrails
             scale: Qt.vector3d(scene.unitsPerMetre, scene.unitsPerMetre, scene.unitsPerMetre)
             visible: scene.showTrail && scene.positionActive
         }
         FlightTrail {
             id: reference
             objectName: "referenceTrail"
+            batching: scene.batchingTrails
             stroke: "#dca8ff"
             scale: path.scale
             visible: scene.positionActive && scene.showReference

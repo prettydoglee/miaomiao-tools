@@ -1,6 +1,8 @@
 """Regression checks for NED translation, the live trail tip, and data gaps."""
 import sys
+import math
 import socket
+import struct
 import tempfile
 import time
 import unittest
@@ -230,6 +232,97 @@ class FlightTrailTest(unittest.TestCase):
                 source.close()
                 win.setProperty("showReference", False)
                 win.hide()
+
+    def test_mouse_scrub_restores_pose_paths_and_playback_state(self):
+        win = self.window
+        controller = win.findChild(QObject, "logPlayback")
+        slider = win.findChild(QQuickItem, "replaySlider")
+        toggle = win.findChild(QQuickItem, "playPause")
+        readout = win.findChild(QQuickItem, "replayTime")
+        reference = win.findChild(QObject, "referenceTrail")
+
+        def until(predicate):
+            deadline = time.monotonic() + 8
+            while not predicate() and time.monotonic() < deadline:
+                QTest.qWait(15)
+            self.assertTrue(predicate())
+
+        def at(item, fraction):
+            return item.mapToScene(QPointF(item.width() * fraction, item.height()/2)).toPoint()
+
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "已存航段.tlog"
+            tx = common.MAVLink(None, srcSystem=7, srcComponent=1)
+            with log.open("wb") as stream:
+                for k in range(21):
+                    samples = [
+                        tx.attitude_encode(k*1000, 0, 0, math.radians(k), k/10, 0, 0),
+                        tx.heartbeat_encode(2, 12, 129, (6 if k >= 8 else 3) << 16, 4, 3),
+                        tx.local_position_ned_encode(k*1000, k, 2*k, -5-k, 0, 0, 0),
+                    ]
+                    if k >= 4:
+                        samples.append(tx.position_target_local_ned_encode(
+                            k*1000, 1, 0, k+1, k+2, -8, 0,0,0,0,0,0,0,0))
+                    for message in samples:
+                        stream.write(struct.pack(">Q", (1700000000+k)*1000000) + message.pack(tx))
+
+            win.show()
+            QTest.qWaitForWindowExposed(win)
+            try:
+                self.assertFalse(slider.isVisible())
+                win.openReplay(QUrl.fromLocalFile(str(log)))
+                until(lambda: slider.isVisible() and controller.property("position") > 0)
+                self.assertEqual(slider.property("to"), 20)
+                QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=at(toggle, .5))
+                self.assertFalse(controller.property("playing"))
+                QTest.mousePress(win, Qt.MouseButton.LeftButton, pos=at(slider, .03))
+                QTest.mouseMove(win, at(slider, .72), 20)
+                preview = slider.property("value")
+                self.assertGreater(preview, 12)
+                self.assertTrue(readout.property("text").endswith(" / 00:20.0"))
+                QTest.mouseRelease(win, Qt.MouseButton.LeftButton, pos=at(slider, .72))
+                until(lambda: controller.property("position") == preview)
+                k = int(preview)
+                self.assertAlmostEqual(win.property("heading"), k, places=4)
+                self.assertVector(self.trail.property("tip"), (2*k, k, -k))
+                self.assertVector(reference.property("tip"), (k+2, 3, -k-1))
+                self.assertEqual(win.property("shownMode"), "OFFBOARD")
+                QTest.qWait(150)
+                self.assertEqual(controller.property("position"), preview)
+
+                QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=at(slider, .1))
+                until(lambda: controller.property("position") < 3)
+                k = int(controller.property("position"))
+                self.assertEqual(self.trail.property("segmentCount"), k)
+                self.assertFalse(reference.property("hasPoints"))
+                self.assertEqual(win.property("shownMode"), "POSCTL")
+                self.assertAlmostEqual(win.property("heading"), k, places=4)
+                slider.forceActiveFocus()
+                QTest.keyClick(win, Qt.Key.Key_End)
+                until(lambda: win.property("replayEnded"))
+                self.assertEqual(readout.property("text"), "00:20.0 / 00:20.0")
+                self.assertAlmostEqual(win.property("heading"), 20, places=4)
+                QTest.keyClick(win, Qt.Key.Key_Home)
+                until(lambda: controller.property("position") == 0)
+                self.assertFalse(controller.property("playing"))
+                self.assertEqual(self.trail.property("segmentCount"), 0)
+
+                QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=at(toggle, .5))
+                until(lambda: controller.property("position") > 0)
+                QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=at(slider, .55))
+                until(lambda: controller.property("position") > 10)
+                after = controller.property("position")
+                until(lambda: controller.property("position") > after + .05)
+                controller.setPlaying(False)
+                for t in (18.1, 4.5, 9.1, 2.25):
+                    controller.seek(t)
+                until(lambda: controller.property("position") == 2.25)
+                self.assertAlmostEqual(win.property("heading"), 2, places=4)
+                self.assertEqual(self.trail.property("segmentCount"), 2)
+            finally:
+                win.returnToLive()
+                win.hide()
+            self.assertFalse(slider.isVisible())
 
     @classmethod
     def tearDownClass(cls):
