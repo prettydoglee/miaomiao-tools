@@ -8,7 +8,8 @@ import time
 import unittest
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, QSettings, Qt, QUrl
+from PySide6.QtCore import QObject, QPoint, QPointF, QSettings, Qt, QUrl
+from PySide6.QtGui import QVector3D
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
@@ -60,6 +61,111 @@ class FlightTrailTest(unittest.TestCase):
         self.assertVector(self.body.property("position"), (310, 465, -156.55))
         self.window.setProperty("showPosition", False)
         self.assertVector(self.body.property("position"), (0, 0, 0))
+
+    def test_mouse_wheel_continues_zooming_in_follow_and_overview(self):
+        win = self.window
+        scene = win.findChild(QQuickItem, "aircraftScene")
+        view = win.findChild(QQuickItem, "aircraftViewport")
+        win.pushPosition(0, 0, -2)
+        win.pushPosition(3, 5, -3)
+        win.show()
+        QTest.qWaitForWindowExposed(win)
+        cursor = scene.mapToScene(QPointF(scene.width()/2, scene.height()/2))
+
+        def wheel(steps):
+            for _ in range(abs(steps)):
+                QTest.wheelEvent(win, cursor, QPoint(0, 120 if steps > 0 else -120))
+            QTest.qWait(40)
+
+        def span():
+            center = scene.property("cameraFocus")
+            return (view.mapFrom3DScene(center + QVector3D(10, 0, 0)).x()
+                    - view.mapFrom3DScene(center).x())
+
+        try:
+            for overview in (False, True):
+                with self.subTest(overview=overview):
+                    scene.setProperty("overview", overview)
+                    scene.setView(0, 90)
+                    QTest.qWait(40)
+                    initial = span()
+                    wheel(20)
+                    close = span()
+                    self.assertGreater(close, initial * 9)
+                    wheel(6)
+                    self.assertGreater(span(), close * 1.8)
+                    self.assertGreater(scene.property("cameraDistance"), scene.property("modelRadius"))
+                    wheel(-46)
+                    distant = span()
+                    self.assertLess(distant, initial / 9)
+                    wheel(-6)
+                    self.assertLess(span(), distant / 1.8)
+                    wheel(26)
+                    self.assertAlmostEqual(span(), initial, delta=initial * .01)
+                    QTest.wheelEvent(win, cursor, QPoint(), QPoint(0, 60))
+                    QTest.qWait(40)
+                    self.assertGreater(span(), initial * 1.2)
+        finally:
+            scene.setProperty("overview", False)
+            scene.setView(138, 26)
+            win.hide()
+
+    def test_middle_drag_moves_the_view_in_screen_pixels_without_moving_the_aircraft(self):
+        win = self.window
+        scene = win.findChild(QQuickItem, "aircraftScene")
+        view = win.findChild(QQuickItem, "aircraftViewport")
+        win.pushPosition(0, 0, -2)
+        win.pushPosition(3, 5, -3)
+        body_position = self.body.property("position")
+        trail_tip = self.trail.property("tip")
+        win.show()
+        QTest.qWaitForWindowExposed(win)
+        start = scene.mapToScene(QPointF(scene.width()/2, scene.height()/2)).toPoint()
+        drag = QPoint(72, -36)
+
+        def drag_with(button):
+            QTest.mousePress(win, button, pos=start)
+            QTest.mouseMove(win, start + drag, 15)
+            QTest.mouseRelease(win, button, pos=start + drag)
+            QTest.qWait(40)
+
+        try:
+            for overview, az, el, zoom in ((False, 138, 26, 0), (False, 0, 90, 2), (True, 90, 0, -2)):
+                with self.subTest(overview=overview, azimuth=az, elevation=el):
+                    scene.setProperty("overview", overview)
+                    scene.setView(az, el)
+                    scene.zoomBy(zoom)
+                    QTest.qWait(40)
+                    point = scene.property("cameraFocus")
+                    before = view.mapFrom3DScene(point)
+                    drag_with(Qt.MouseButton.MiddleButton)
+                    after = view.mapFrom3DScene(point)
+                    self.assertAlmostEqual(after.x() - before.x(), drag.x(), delta=.7)
+                    self.assertAlmostEqual(after.y() - before.y(), drag.y(), delta=.7)
+                    self.assertEqual((scene.property("azimuth"), scene.property("elevation")), (az, el))
+                    self.assertEqual(self.body.property("position"), body_position)
+                    self.assertEqual(self.trail.property("tip"), trail_tip)
+                    pan = scene.property("panOffset")
+                    drag_with(Qt.MouseButton.LeftButton)
+                    self.assertEqual(scene.property("panOffset"), pan)
+                    self.assertNotEqual(scene.property("azimuth"), az)
+
+            toggle = win.findChild(QQuickItem, "trailOverview")
+            pos = toggle.mapToScene(QPointF(toggle.width()/2, toggle.height()/2)).toPoint()
+            QTest.mouseClick(win, Qt.MouseButton.LeftButton, pos=pos)
+            self.assertFalse(scene.property("overview"))
+            self.assertEqual(scene.property("panOffset"), QVector3D())
+            self.assertEqual(scene.property("distance"), scene.property("defaultDistance"))
+            drag_with(Qt.MouseButton.MiddleButton)
+            offset = scene.property("panOffset")
+            win.pushPosition(15, 20, -3)
+            self.assertEqual(scene.property("panOffset"), offset)
+            scene.setView(138, 26)
+            self.assertEqual(scene.property("panOffset"), QVector3D())
+        finally:
+            scene.setProperty("overview", False)
+            scene.setView(138, 26)
+            win.hide()
 
     def test_missing_samples_start_a_separate_segment(self):
         self.window.pushPosition(0, 0, 0)

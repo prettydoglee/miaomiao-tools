@@ -78,34 +78,62 @@ Item {
         path.clearTrail()
         reference.clearTrail()
     }
-    readonly property vector3d cameraFocus: {
+    property vector3d panOffset: Qt.vector3d(0, 0, 0)
+    readonly property vector3d cameraFocus: trackingCenter.plus(panOffset)
+    readonly property vector3d trackingCenter: {
         if (fitTrail) return trailMin.plus(trailMax).times(0.5 * unitsPerMetre)
         // Keep the camera still for small displacements and follow longer flights.
         const travel = modelOffset.length()
         const margin = distance * 0.12
         return travel > margin ? modelOffset.times((travel - margin) / travel) : Qt.vector3d(0, 0, 0)
     }
-    readonly property real cameraDistance: {
+    readonly property real defaultDistance: 345
+    readonly property real modelRadius: 137
+    readonly property real tanHalfFov: Math.tan(21 * Math.PI / 180)
+    readonly property real framingDistance: {
         if (!fitTrail) return positionActive ? distance * 1.55 : distance
-        const radius = trailMax.minus(trailMin).length() * unitsPerMetre / 2 + 137
-        const halfFov = Math.atan(Math.tan(21 * Math.PI / 180) * Math.min(1, width / Math.max(1, height)))
-        return radius / Math.sin(halfFov) * 1.10 * distance / 345
+        const radius = trailMax.minus(trailMin).length() * unitsPerMetre / 2 + modelRadius
+        const aspect = Math.max(1, width) / Math.max(1, height)
+        const halfFov = Math.atan(tanHalfFov * Math.min(1, aspect))
+        return radius / Math.sin(halfFov) * 1.10 * distance / defaultDistance
     }
+    // At close range, tighten the lens so the camera does not pass through the aircraft.
+    readonly property real cameraDistance: Math.max(modelRadius * 1.5, framingDistance)
+    readonly property real halfViewHeight: framingDistance * tanHalfFov
     readonly property real gridStep: unitsPerMetre / 2
-    readonly property int gridX: Math.round(cameraFocus.x / gridStep)
-    readonly property int gridZ: Math.round(cameraFocus.z / gridStep)
+    readonly property real gridX: Math.round(cameraFocus.x / gridStep)
+    readonly property real gridZ: Math.round(cameraFocus.z / gridStep)
     property real azimuth: 138
     property real elevation: 26
-    property real distance: 345
+    property real distance: defaultDistance
+
+    function zoomBy(delta) {
+        const factor = Math.exp(-delta)
+        const nextSpan = framingDistance * factor
+        // The renderer stores the projection and depth calculations as floats.
+        if (nextSpan > 0 && Number.isFinite(Math.fround(1 / nextSpan)) &&
+                Number.isFinite(Math.fround(nextSpan * nextSpan))) distance *= factor
+    }
+    function panBy(dx, dy) {
+        const unitsPerPixel = 2 * halfViewHeight / Math.max(1, height)
+        const screenDelta = Qt.vector3d(-dx * unitsPerPixel, dy * unitsPerPixel, 0)
+        panOffset = panOffset.plus(eye.mapDirectionToScene(screenDelta))
+    }
+    function resetFraming() {
+        panOffset = Qt.vector3d(0, 0, 0)
+        distance = defaultDistance
+    }
+    onOverviewChanged: resetFraming()
 
     function setView(az, el) {
         azimuth = az
         elevation = el
-        distance = 345
+        resetFraming()
     }
 
     View3D {
         id: view
+        objectName: "aircraftViewport"
         anchors.fill: parent
         camera: eye
         environment: SceneEnvironment {
@@ -120,8 +148,12 @@ Item {
             Node {
                 eulerRotation.x: -scene.elevation
                 PerspectiveCamera {
-                    id: eye; z: scene.cameraDistance; clipNear: 1
-                    clipFar: Math.max(1600, scene.cameraDistance * 3 + scene.groundDistance * 5); fieldOfView: 42
+                    id: eye
+                    z: scene.cameraDistance
+                    fieldOfViewOrientation: PerspectiveCamera.Vertical
+                    fieldOfView: 2 * Math.atan(scene.halfViewHeight / scene.cameraDistance) * 180 / Math.PI
+                    clipNear: Math.max(1, scene.cameraDistance / 1000)
+                    clipFar: Math.max(1600, scene.cameraDistance * 3 + scene.groundDistance * 5)
                 }
             }
         }
@@ -166,7 +198,7 @@ Item {
                 source: "#Rectangle"
                 eulerRotation.x: -90
                 // Keep metre-wide texture repeats aligned with world coordinates as the camera moves.
-                readonly property int metres: 2 * Math.ceil(Math.max(8,
+                readonly property real metres: 2 * Math.ceil(Math.max(8,
                     (2 * scene.cameraDistance + 3 * scene.groundDistance) / scene.unitsPerMetre))
                 x: Math.round(grid.x / scene.unitsPerMetre) * scene.unitsPerMetre - grid.x
                 z: Math.round(grid.z / scene.unitsPerMetre) * scene.unitsPerMetre - grid.z
@@ -272,18 +304,27 @@ Item {
     }
     MouseArea {
         anchors.fill: parent
+        acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+        cursorShape: (pressedButtons & Qt.MiddleButton) ? Qt.ClosedHandCursor : Qt.ArrowCursor
         property real lastX
         property real lastY
         onPressed: (e) => { lastX = e.x; lastY = e.y }
         onPositionChanged: (e) => {
             if (!pressed) return
-            scene.azimuth -= (e.x - lastX) * 0.45
-            scene.elevation = Math.max(-80, Math.min(90, scene.elevation + (e.y - lastY) * 0.45))
+            const dx = e.x - lastX, dy = e.y - lastY
+            if (pressedButtons & Qt.MiddleButton) {
+                scene.panBy(dx, dy)
+            } else if (pressedButtons & Qt.LeftButton) {
+                scene.azimuth -= dx * 0.45
+                scene.elevation = Math.max(-80, Math.min(90, scene.elevation + dy * 0.45))
+            }
             lastX = e.x
             lastY = e.y
         }
         onWheel: (e) => {
-            scene.distance = Math.max(235, Math.min(620, scene.distance * Math.exp(-e.angleDelta.y / 1000)))
+            const delta = e.pixelDelta.y ? e.pixelDelta.y / 240 : e.angleDelta.y / 1000
+            if (!delta) { e.accepted = false; return }
+            scene.zoomBy(delta)
             e.accepted = true
         }
     }

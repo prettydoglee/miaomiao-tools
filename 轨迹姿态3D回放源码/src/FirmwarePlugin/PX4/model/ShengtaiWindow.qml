@@ -403,14 +403,16 @@ Window {
                     visible: modelScene.positionActive && (win.showTrail || (win.showReference && modelScene.referenceExtent))
                     text: modelScene.overview ? "跟随飞机" : "航迹全览"
                     implicitWidth: 80
-                    onClicked: { modelScene.overview = !modelScene.overview; modelScene.distance = 345 }
+                    onClicked: modelScene.overview = !modelScene.overview
                 }
                 ViewButton { text: "斜视"; onClicked: modelScene.setView(138, 26) }
                 ViewButton { text: "俯视"; onClicked: modelScene.setView(0, 90) }
                 ViewButton { text: "侧视"; onClicked: modelScene.setView(90, 0) }
             }
             Caption {
-                anchors { left: parent.left; bottom: parent.bottom; margins: 16 }
+                id: sourceCaption
+                anchors { left: parent.left; right: navigationHint.left; bottom: parent.bottom; margins: 16 }
+                elide: Text.ElideRight
                 text: (!win.lastSample ? (win.shownMode.length ? "已收到心跳 · 等待飞控姿态" : "模型预览 · 尚未收到飞控姿态") :
                       (win.fresh && !isFinite(win.heading) ? "机头接近垂直 · 滚转与航向无法独立读出" :
                       (win.replay && playback.fileName.toLowerCase().endsWith(".ulg") ? "vehicle_attitude" :
@@ -418,10 +420,18 @@ Window {
                       (!win.replay && win.liveRates.length ? "  ·  " + win.liveRates : "")
             }
             Caption {
+                visible: win.positionOrigin === null
+                anchors { left: sourceCaption.left; bottom: sourceCaption.top; bottomMargin: 3 }
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+                text: "地面预览 · 等待局部位置"
+            }
+            Caption {
+                id: navigationHint
                 anchors { right: parent.right; bottom: parent.bottom; margins: 16 }
                 Accessible.role: Accessible.StaticText
                 Accessible.name: text
-                text: win.positionOrigin === null ? "地面预览 · 等待局部位置" : "拖动旋转视角  ·  滚轮缩放"
+                text: "左键旋转  ·  中键平移  ·  滚轮缩放"
             }
         }
         Rectangle {
