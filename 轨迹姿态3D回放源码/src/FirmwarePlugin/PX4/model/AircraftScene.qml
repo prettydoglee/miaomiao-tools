@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 import QtQuick3D
 
 Item {
@@ -26,14 +27,24 @@ Item {
     property bool moving: false
     property real originHeight: 0
     property real measuredHeight: NaN
+    property real groundHeight: 0
+    property vector3d originNeu: Qt.vector3d(0, 0, 0)
+    property var ghostFrames: []
+    property bool showMounts: false
     // The CAD mesh was baked at 0.155 scene units per millimetre.
     readonly property real unitsPerMetre: 155
-    readonly property real groundY: positionActive ? -originHeight * unitsPerMetre :
-                                   Number.isFinite(measuredHeight) ? -measuredHeight * unitsPerMetre : -108
+    readonly property real groundY: groundHeight * unitsPerMetre - (positionActive ? originHeight * unitsPerMetre :
+                                    Number.isFinite(measuredHeight) ? measuredHeight * unitsPerMetre : 108)
     readonly property real groundDistance: Math.abs(cameraFocus.y - groundY)
     readonly property vector3d modelOffset: positionActive ?
         displayedMetres.times(unitsPerMetre) : Qt.vector3d(0, 0, 0)
     function sceneMetres(neu) { return Qt.vector3d(neu.y, neu.z, -neu.x) }
+    function bodyRotation(w, x, y, z) { return Qt.quaternion(w, y, -z, -x) }
+    // STEP part lianjieganjg, solid 3: midpoint of the 602 mm transverse tube.
+    // Baked XYZ = 0.155 * (CAD.y - 600, CAD.z - 229, CAD.x - 445), CAD in mm.
+    readonly property vector3d meshCg: Qt.vector3d(0.00005, -9.66242, -9.68747)
+    // IMU relative to CG in body FRD is (-0.30, 0, -0.15) m.
+    readonly property vector3d imuOffset: Qt.vector3d(0, 0.15, 0.30).times(unitsPerMetre)
     onDisplayedMetresChanged: if (moving) path.previewPoint(displayedMetres)
     Vector3dAnimation {
         id: move
@@ -88,7 +99,7 @@ Item {
         return travel > margin ? modelOffset.times((travel - margin) / travel) : Qt.vector3d(0, 0, 0)
     }
     readonly property real defaultDistance: 345
-    readonly property real modelRadius: 137
+    readonly property real modelRadius: 146   // Furthest mesh vertex is 145.81 units from the crossbar midpoint.
     readonly property real tanHalfFov: Math.tan(21 * Math.PI / 180)
     readonly property real framingDistance: {
         if (!fitTrail) return positionActive ? distance * 1.55 : distance
@@ -131,11 +142,36 @@ Item {
         resetFraming()
     }
 
+    component Airframe: Node {
+        position: scene.meshCg.times(-1)
+        Model { source: "front.mesh"; materials: [frontMaterial] }
+        Model { source: "aft.mesh"; materials: [aftMaterial] }
+        Model { source: "frame.mesh"; materials: [frameMaterial] }
+    }
+
+    property bool exporting: false
+    signal imageExported(bool success)
+    function exportPng(url) {
+        if (exporting || !url || view.width < 1 || view.height < 1) return false
+        exporting = true
+        const dpr = view.Screen.devicePixelRatio
+        const logicalSize = Qt.size(Math.round(view.explicitTextureWidth / dpr),
+                                    Math.max(1, Math.round(view.explicitTextureHeight / dpr)))
+        const started = view.grabToImage(function(result) {
+            let saved = false
+            try { saved = result.saveToFile(url) }
+            finally { scene.exporting = false; scene.imageExported(saved) }
+        }, logicalSize)
+        if (!started) { exporting = false; imageExported(false) }
+        return started
+    }
     View3D {
         id: view
         objectName: "aircraftViewport"
         anchors.fill: parent
         camera: eye
+        explicitTextureWidth: scene.exporting ? 2560 : 0
+        explicitTextureHeight: scene.exporting ? Math.max(1, Math.round(2560 * height / Math.max(1, width))) : 0
         environment: SceneEnvironment {
             backgroundMode: SceneEnvironment.Color
             clearColor: "#14212a"
@@ -262,6 +298,7 @@ Item {
             }
         }
         Node {
+            id: body
             objectName: "aircraftBody"
             position: scene.modelOffset
             rotation: scene.orientation
@@ -269,21 +306,54 @@ Item {
                 enabled: scene.attitudeBlendMs > 0
                 QuaternionAnimation { type: QuaternionAnimation.Slerp; duration: scene.attitudeBlendMs }
             }
-            Model {
-                source: "front.mesh"
-                materials: [PrincipledMaterial { baseColor: "#f0a15f"; roughness: 0.70 }]
-            }
-            Model {
-                source: "aft.mesh"
-                materials: [PrincipledMaterial { baseColor: "#c3d7dc"; roughness: 0.66 }]
-            }
-            Model {
-                source: "frame.mesh"
-                materials: [PrincipledMaterial { baseColor: "#8fa4af"; roughness: 0.60 }]
+            Airframe { objectName: "aircraftGeometry" }
+        }
+        PrincipledMaterial { id: frontMaterial; baseColor: "#f0a15f"; roughness: 0.70 }
+        PrincipledMaterial { id: aftMaterial; baseColor: "#c3d7dc"; roughness: 0.66 }
+        PrincipledMaterial { id: frameMaterial; baseColor: "#8fa4af"; roughness: 0.60 }
+        Repeater3D {
+            model: scene.positionActive ? scene.ghostFrames.length : 0
+            delegate: Node {
+                required property int index
+                objectName: "ghostBody" + index
+                readonly property var sample: scene.ghostFrames[index]
+                visible: !!sample
+                position: sample ? scene.sceneMetres(Qt.vector3d(sample[1], sample[2], -sample[3])
+                                        .minus(scene.originNeu)).times(scene.unitsPerMetre) : Qt.vector3d(0, 0, 0)
+                rotation: sample ? scene.bodyRotation(sample[4], sample[5], sample[6], sample[7]) : Qt.quaternion(1, 0, 0, 0)
+                opacity: 0.12 + 0.45 * (index + 1) / Math.max(1, scene.ghostFrames.length)
+                Airframe {}
             }
         }
     }
 
+    // Project the installation points onto the view so the IMU is visible inside its box.
+    Repeater {
+        model: scene.showMounts ? 2 : 0
+        delegate: Row {
+            id: marker
+            required property int index
+            objectName: index === 0 ? "cgMarker" : "imuMarker"
+            property vector3d pixel
+            visible: pixel.z > 0
+            x: pixel.x - 4; y: pixel.y - height / 2; spacing: 3
+            Rectangle {
+                width: 8; height: width; radius: width / 2; border.color: "#152127"
+                anchors.verticalCenter: parent.verticalCenter
+                color: marker.index === 0 ? "#ffe878" : "#78d6ff"
+            }
+            Rectangle {
+                width: mountLabel.implicitWidth + 8; height: mountLabel.implicitHeight + 2
+                color: "#d91b2b35"; radius: 3
+                Text { id: mountLabel; anchors.centerIn: parent; text: marker.index === 0 ? "重心" : "IMU"; color: "white"; font.pixelSize: 12 }
+            }
+            Timer {
+                interval: 33; repeat: true; triggeredOnStart: true; running: scene.showMounts && scene.visible
+                onTriggered: marker.pixel = view.mapFrom3DScene(body.mapPositionToScene(
+                    marker.index === 0 ? Qt.vector3d(0, 0, 0) : scene.imuOffset))
+            }
+        }
+    }
     Item {
         width: 78; height: 78
         anchors { right: parent.right; bottom: parent.bottom; rightMargin: 20; bottomMargin: 42 }

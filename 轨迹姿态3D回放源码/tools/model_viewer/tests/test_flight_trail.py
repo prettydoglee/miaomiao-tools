@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QSettings, Qt, QUrl
-from PySide6.QtGui import QVector3D
+from PySide6.QtGui import QImage, QVector3D
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pymavlink.dialects.v20 import common
 from viewer import LocalForward, ModelLogReader, Telemetry, WINDOW
 from flight_history import HistoryProvider, MeasurementHistory
+from replay_log import ReplayTimeline
 from test_history_reference import write_curve_fixture
 
 
@@ -61,6 +62,154 @@ class FlightTrailTest(unittest.TestCase):
         self.assertVector(self.body.property("position"), (310, 465, -156.55))
         self.window.setProperty("showPosition", False)
         self.assertVector(self.body.property("position"), (0, 0, 0))
+
+    def test_crossbar_midpoint_stays_on_trail_and_imu_rotates_about_it(self):
+        win = self.window
+        geometry = win.findChild(QObject, "aircraftGeometry")
+        scene = win.findChild(QQuickItem, "aircraftScene")
+        # Measured directly on the outer cylindrical surface in the baked mesh.
+        midpoint = QVector3D(.00005, -9.66242, -9.68747)
+        imu = scene.property("imuOffset")
+        self.assertVector(imu, (0, 23.25, 46.5))
+        win.pushPosition(5, 12, -3)
+        win.pushPosition(7, 15, -4)
+        s = math.sqrt(.5)
+        for quaternion, expected_imu in [((1, 0, 0, 0), (0, 23.25, 46.5)),
+                                           ((s, 0, 0, s), (-46.5, 23.25, 0)),
+                                           ((s, 0, s, 0), (0, -46.5, 23.25))]:
+            win.pushAttitude(*quaternion, 0, 0, 0, True)
+            cg = geometry.mapPositionToScene(midpoint)
+            self.assertVector(cg, (465, 155, -310))
+            self.assertLess((cg - self.trail.property("tip") * 155).length(), .001)
+            self.assertVector(self.body.mapPositionToScene(imu) - cg, expected_imu)
+
+    def test_ground_dialog_moves_only_the_plane_with_and_without_positions(self):
+        win = self.window
+        grid = win.findChild(QObject, "referenceGrid")
+        ground_input = win.findChild(QQuickItem, "groundHeightInput")
+        options = win.findChild(QObject, "sceneOptions")
+        def click(name):
+            item = win.findChild(QQuickItem, name)
+            pos = item.mapToScene(QPointF(item.width()/2, item.height()/2)).toPoint()
+            QTest.mouseClick(item.window(), Qt.MouseButton.LeftButton, pos=pos)
+            QTest.qWait(40)
+        win.show()
+        QTest.qWaitForWindowExposed(win)
+        try:
+            initial_y = grid.property("y")
+            click("featuresButton")
+            click("groundOptionsItem")
+            self.assertTrue(options.property("visible"))
+            ground_input.setProperty("text", "-0.35")
+            click("applySceneOptions")
+            self.assertFalse(options.property("visible"))
+            self.assertAlmostEqual(grid.property("y"), initial_y - .35*155, places=4)
+            win.pushPosition(1, 5, -2)
+            win.pushPosition(2, 6, -3)
+            for show_position in (True, False):
+                win.setProperty("showPosition", show_position)
+                win.setProperty("groundHeight", .40)
+                self.assertAlmostEqual((self.body.property("y") - grid.property("y"))/155, 2.60, places=5)
+                self.assertVector(win.property("localNeu"), (2, 6, 3))
+                self.assertVector(self.trail.property("tip"), (1, 1, -1))
+            click("featuresButton")
+            click("showMountsItem")
+            QTest.qWait(70)
+            self.assertTrue(win.property("showMounts"))
+            def collect(item):
+                yield item
+                for child in item.childItems():
+                    yield from collect(child)
+            markers = [i for i in collect(win.contentItem()) if i.objectName() in ("cgMarker", "imuMarker")]
+            self.assertEqual(len(markers), 2)
+            self.assertTrue(all(i.isVisible() for i in markers))
+        finally:
+            win.setProperty("groundHeight", 0)
+            win.setProperty("showMounts", False)
+            win.hide()
+
+    def test_replay_ghosts_follow_paused_seeks_and_appear_in_export(self):
+        import numpy as np
+        win = self.window
+        playback = win.findChild(QObject, "logPlayback")
+        scene = win.findChild(QQuickItem, "aircraftScene")
+        def until(predicate):
+            deadline = time.monotonic() + 10
+            while not predicate() and time.monotonic() < deadline:
+                QTest.qWait(20)
+            self.assertTrue(predicate())
+        def frames():
+            return scene.property("ghostFrames").toVariant()
+        def export(path):
+            win.saveScenePng(QUrl.fromLocalFile(str(path)))
+            until(lambda: path.exists() and not scene.property("exporting"))
+            img = QImage(str(path)).convertToFormat(QImage.Format.Format_RGB32)
+            self.assertAlmostEqual(img.width(), 2560, delta=win.devicePixelRatio())
+            self.assertGreater(img.height(), 500)
+            return np.frombuffer(img.constBits(), dtype=np.uint8).reshape(img.height(), img.width(), 4).copy()
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "重影航段.tlog"
+            tx = common.MAVLink(None, srcSystem=1, srcComponent=1)
+            with log.open("wb") as stream:
+                for k in range(21):
+                    for msg in (tx.attitude_encode(k*100, 0, 0, k*.03, 0, 0, 0),
+                                tx.local_position_ned_encode(k*100, k*.1, k*.05, -1, 0, 0, 0)):
+                        stream.write(struct.pack(">Q", 1700000000000000+k*100000) + msg.pack(tx))
+            win.show()
+            QTest.qWaitForWindowExposed(win)
+            try:
+                win.openReplay(QUrl.fromLocalFile(str(log)))
+                until(lambda: playback.property("seekable") and playback.property("hasFrame"))
+                playback.setPlaying(False)
+                playback.seek(1.7)
+                until(lambda: playback.property("position") == 1.7)
+                options = win.findChild(QObject, "sceneOptions")
+                options.editGhosts()
+                win.findChild(QQuickItem, "enableGhosts").setProperty("checked", True)
+                win.findChild(QQuickItem, "ghostIntervalInput").setProperty("text", "0.4")
+                win.findChild(QQuickItem, "ghostCountInput").setProperty("value", 3)
+                options.accept()
+                until(lambda: len(frames()) == 3)
+                self.assertAlmostEqual(frames()[-1][0], 1.6)
+                self.assertFalse(playback.property("playing"))
+                scene.setProperty("overview", True)
+                scene.setView(40, 40)
+                QTest.qWait(120)
+                with_ghosts = export(Path(folder) / "有重影 1.png")
+                win.setProperty("showGhosts", False)
+                until(lambda: len(frames()) == 0 and not playback.property("waiting"))
+                QTest.qWait(120)
+                without = export(Path(folder) / "无重影 2.png")
+                diff = np.abs(with_ghosts[:,:,:3].astype(np.int16) - without[:,:,:3])
+                self.assertGreater(np.count_nonzero(diff.max(axis=2) > 16), 500)
+                win.setProperty("showGhosts", True)
+                playback.seek(.51)
+                until(lambda: playback.property("position") == .51 and len(frames()) == 2)
+                self.assertAlmostEqual(frames()[-1][0], .4)
+                self.assertLess(frames()[-1][1], .6)
+            finally:
+                win.returnToLive()
+                win.setProperty("showGhosts", False)
+                win.setProperty("ghostIntervalMs", 500)
+                win.setProperty("ghostCount", 8)
+                scene.setProperty("overview", False)
+                scene.setView(138, 26)
+                win.hide()
+
+    def test_ghost_samples_skip_missing_data_and_coordinate_resets(self):
+        def pose(t): return (1, t, ("pose", 1.1, 0, 0, 0, 0, 0, 0, True))
+        def pos(t, north, reset=False): return (1, t, ("position", north, north, north, reset))
+        timeline = ReplayTimeline([pos(0, 0), pose(0), pos(.2, None), pose(.4),
+                                   pos(.6, 6), pose(.8), pos(.8, 8), pos(.93, 93, True),
+                                   pose(1.2), pos(1.2, 12), pos(1.9, 19)])
+        key, rows = timeline.ghost_frames(.91, 100, 24)
+        sample_times = [round(row[0], 2) for row in rows]
+        self.assertEqual(sample_times, [0, .6, .8])
+        self.assertTrue(all(row[4] == 1 for row in rows))
+        self.assertEqual(timeline.ghost_frames(.92, 100, 24, key), (key, None))
+        self.assertEqual(timeline.ghost_frames(1.18, 100, 24)[1], [])
+        self.assertEqual([r[1] for r in timeline.ghost_frames(1.99, 100, 24)[1]], [12])
+        self.assertEqual(timeline.ghost_frames(1.99, 100, 2)[1], [])
 
     def test_mouse_wheel_continues_zooming_in_follow_and_overview(self):
         win = self.window

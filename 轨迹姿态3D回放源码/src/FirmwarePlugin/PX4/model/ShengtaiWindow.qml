@@ -50,6 +50,7 @@ Window {
     ModelLogPlayback {
         id: playback
         window: win
+        onWaitingChanged: if (!waiting && win.exportTarget) Qt.callLater(win.finishSceneExport)
         onErrorMessage: (detail) => { logError.informativeText = detail; logError.open() }
     }
     FileDialog {
@@ -60,6 +61,30 @@ Window {
         onAccepted: win.openReplay(selectedFile)
     }
     MessageDialog { id: logError; title: "日志回放"; text: "无法回放这个文件" }
+    SceneOptions { id: sceneOptions; objectName: "sceneOptions"; viewer: win }
+    FileDialog {
+        id: imagePicker
+        title: "导出当前三维视图"
+        fileMode: FileDialog.SaveFile
+        nameFilters: ["PNG 图像 (*.png)"]
+        defaultSuffix: "png"
+        onAccepted: win.saveScenePng(selectedFile)
+    }
+    property var exportTarget: null
+    property string imageStatus: ""
+    function saveScenePng(url) {
+        playback.setPlaying(false)
+        exportTarget = url
+        finishSceneExport()
+    }
+    function finishSceneExport() {
+        if (!exportTarget || (playback.seekable && (playback.waiting || playback.seekTarget !== null))) return
+        const url = exportTarget
+        exportTarget = null
+        modelScene.exportPng(url)
+    }
+    Timer { id: statusTimer; interval: 5000; onTriggered: win.imageStatus = "" }
+    MessageDialog { id: imageError; title: "导出三维图"; text: "PNG 保存失败，请检查保存位置后重试。" }
     property double lastSample: 0
     property double lastQuaternion: 0
     property double clockMs: 0
@@ -82,10 +107,28 @@ Window {
         property bool showPosition: true
         property bool showTrail: true
         property bool showReference: false
+        property real groundHeight: 0
+        property bool showMounts: false
+        property bool showGhosts: false
+        property int ghostIntervalMs: 500
+        property int ghostCount: 8
     }
     property alias showPosition: features.showPosition
     property alias showTrail: features.showTrail
     property alias showReference: features.showReference
+    property alias groundHeight: features.groundHeight
+    property alias showMounts: features.showMounts
+    property alias showGhosts: features.showGhosts
+    property alias ghostIntervalMs: features.ghostIntervalMs
+    property alias ghostCount: features.ghostCount
+    property var ghostFrames: []
+    function scheduleGhostRefresh() {
+        if (playback && playback.seekable) Qt.callLater(playback.refreshGhosts)
+    }
+    onShowPositionChanged: scheduleGhostRefresh()
+    onShowGhostsChanged: scheduleGhostRefresh()
+    onGhostIntervalMsChanged: scheduleGhostRefresh()
+    onGhostCountChanged: scheduleGhostRefresh()
     property string referenceSource: ""
     property string referenceSegment: ""
     property double referenceTime: 0
@@ -125,6 +168,7 @@ Window {
         !positionValid ? "定位无效" : !positionFresh ? "位置中断" : ""
 
     function resetModel() {
+        ghostFrames = []
         liveAttitudeBlendMs = livePositionBlendMs = 0
         lastSample = 0
         lastQuaternion = 0
@@ -185,7 +229,7 @@ Window {
         if (fromQuaternion) lastQuaternion = sampleTime
         w /= norm; x /= norm; y /= norm; z /= norm
         // Body FRD and world NED are both mapped to Qt (east, up, south).
-        sceneRotation = Qt.quaternion(w, y, -z, -x)
+        sceneRotation = modelScene.bodyRotation(w, x, y, z)
         const sinPitch = Math.max(-1, Math.min(1, 2 * (w*y - z*x)))
         const deg = 180 / Math.PI
         pitch = Math.asin(sinPitch) * deg
@@ -299,7 +343,7 @@ Window {
             ViewButton { text: "返回实时"; implicitWidth: 78; visible: win.replay || !!playback.pending; onClicked: win.returnToLive() }
             Caption {
                 Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight
-                text: playback.pending ? "正在读取  " + playback.pending.fileName : win.flightStatus
+                text: win.imageStatus || (playback.pending ? "正在读取  " + playback.pending.fileName : win.flightStatus)
                 ToolTip.visible: statusHover.hovered && truncated
                 ToolTip.text: text
                 HoverHandler { id: statusHover }
@@ -311,6 +355,7 @@ Window {
                 Menu {
                     id: featureMenu
                     y: parent.height
+                    width: 214
                     MenuItem {
                         text: "选择已存航段…"
                         visible: win.captureEnabled
@@ -350,6 +395,26 @@ Window {
                             win.referenceLinkRequested(checked)
                         }
                     }
+                    MenuSeparator {}
+                    MenuItem {
+                        objectName: "showMountsItem"; text: "显示重心与 IMU"
+                        checkable: true; checked: win.showMounts
+                        onTriggered: win.showMounts = checked
+                    }
+                    MenuItem {
+                        objectName: "groundOptionsItem"; text: "地面 Z 高度…"
+                        onTriggered: sceneOptions.editGround()
+                    }
+                    MenuItem {
+                        objectName: "ghostOptionsItem"; text: "轨迹重影…"
+                        enabled: playback.seekable
+                        onTriggered: sceneOptions.editGhosts()
+                    }
+                    MenuItem {
+                        objectName: "exportSceneItem"; text: "导出三维图 PNG…"
+                        enabled: !modelScene.exporting && !win.exportTarget
+                        onTriggered: { playback.setPlaying(false); imagePicker.open() }
+                    }
                 }
             }
         }
@@ -368,6 +433,14 @@ Window {
                 positionActive: win.showPosition && win.positionOrigin !== null
                 originHeight: win.positionOrigin === null ? 0 : win.positionOrigin.z
                 measuredHeight: win.positionOrigin !== null ? win.localNeu.z : NaN
+                groundHeight: win.groundHeight
+                originNeu: win.positionOrigin ?? Qt.vector3d(0, 0, 0)
+                showMounts: win.showMounts
+                ghostFrames: win.replay && win.showGhosts && win.showPosition ? win.ghostFrames : []
+                onImageExported: (success) => {
+                    if (success) { win.imageStatus = "三维图已保存"; statusTimer.restart() }
+                    else imageError.open()
+                }
                 showTrail: win.showTrail
                 showReference: win.showReference
                 batchingTrails: win.batchingTrails
@@ -382,6 +455,7 @@ Window {
                     width: 14; height: 3; radius: 1; color: "#52e5bb"; anchors.verticalCenter: parent.verticalCenter
                 }
                 Caption { visible: modelScene.positionActive && win.showTrail; text: "实测航迹" }
+                Caption { visible: playback.seekable && win.showGhosts && win.showPosition; text: "历史机影 " + win.ghostFrames.length }
                 Rectangle {
                     visible: win.showPosition && win.showReference
                     width: 14; height: 3; radius: 1; color: "#dca8ff"; anchors.verticalCenter: parent.verticalCenter
@@ -537,7 +611,7 @@ Window {
                     }
                 }
                 Caption {
-                    text: win.positionStatus || "Z = 0 参考面 · 每格 0.5 m"
+                    text: win.positionStatus || ("地面 Z " + win.groundHeight.toFixed(2) + " m · 每格 0.5 m")
                     color: win.positionStatus ? "#efb879" : "#a0b6c0"
                 }
             }

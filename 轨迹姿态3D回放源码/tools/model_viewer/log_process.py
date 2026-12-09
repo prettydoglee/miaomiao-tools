@@ -34,7 +34,14 @@ class ModelLogReader(QObject):
 
     @Slot(int, float, float)
     def requestFrame(self, revision, previous, target):
-        command = json.dumps([revision, previous, target], allow_nan=False) + "\n"
+        self.write_command([revision, previous, target])
+
+    @Slot(int, float, float, int, int, str)
+    def requestGhostFrame(self, revision, previous, target, interval_ms, count, cached_key):
+        self.write_command([revision, previous, target, interval_ms, count, cached_key])
+
+    def write_command(self, fields):
+        command = json.dumps(fields, allow_nan=False) + "\n"
         self.process.write(command.encode("ascii"))
 
     @Slot()

@@ -22,6 +22,7 @@ QtObject {
     property int revision: 0
     property bool waiting: false
     property bool hasFrame: false
+    property string ghostKey: ""
     readonly property Timer ticker: Timer {
         interval: 25; repeat: true; running: playback.seekable && playback.playing
         onTriggered: playback.requestNext()
@@ -38,7 +39,18 @@ QtObject {
             if (target <= position) return
         }
         waiting = true
-        active.requestFrame(revision, hasFrame ? position : -1, target)
+        const previous = hasFrame ? position : -1
+        if (window.showGhosts && window.showPosition) {
+            const key = previous < 0 || target < previous ? "" : ghostKey
+            active.requestGhostFrame(revision, previous, target, window.ghostIntervalMs, window.ghostCount, key)
+        } else {
+            active.requestFrame(revision, previous, target)
+        }
+    }
+    function refreshGhosts() {
+        ghostKey = ""
+        window.ghostFrames = []
+        if (seekable && active) seek(seekTarget ?? position)
     }
     function seek(seconds) {
         if (!seekable || !Number.isFinite(seconds)) return
@@ -89,6 +101,10 @@ QtObject {
             window.batchingTrails = false
         }
         hasFrame = true
+        if (event.length > 5) {
+            ghostKey = event[5]
+            if (event[6] !== null) window.ghostFrames = event[6]
+        }
         position = event[2]
         window.clockMs = epochMs + position * 1000
         if (seekTarget !== null) {
@@ -115,6 +131,7 @@ QtObject {
         const old = active, candidate = pending
         seekable = playing = waiting = hasFrame = false
         seekTarget = null
+        ghostKey = ""
         duration = position = 0
         active = null
         pending = null
@@ -151,6 +168,7 @@ QtObject {
             duration = event[2] ?? 0
             position = 0
             epochMs = Date.now()
+            ghostKey = ""
             seekable = event.length > 2
             playing = seekable && duration > 0
             seekTarget = null

@@ -222,8 +222,13 @@ def replay_events(path, requested_system=0):
 
 
 class ReplayTimeline:
+    MAX_GHOSTS = 24
+    GHOST_SAMPLE_AGE = 0.25
+
     def __init__(self, events):
         self.paths = []
+        self.positions = []
+        self.position_resets = []
         self.poses = []
         self.modes = []
         self.duration = 0.0
@@ -241,7 +246,12 @@ class ReplayTimeline:
             elif event[0] == "mode":
                 self.modes.append((stamp, event))
             else:
-                self.paths.append((stamp, event))
+                row = (stamp, event)
+                self.paths.append(row)
+                if event[0] == "position":
+                    self.positions.append(row)
+                    if event[4]:
+                        self.position_resets.append(stamp)
 
     def frame(self, previous, target):
         # Paths need all intervening points (including gaps and origin resets).
@@ -258,15 +268,48 @@ class ReplayTimeline:
                 rows.append(track[end - 1])
         return reset, rows
 
+    def ghost_frames(self, target, interval_ms, count, cached_key=""):
+        """Sample the recorded position and attitude on a fixed grid before the playhead."""
+        step = min(3600000, max(50, int(interval_ms))) / 1000.0
+        count = min(self.MAX_GHOSTS, max(1, int(count)))
+        last_tick = math.ceil(target / step - 1e-9) - 1
+        resets = bisect_right(self.position_resets, target)
+        segment_start = self.position_resets[resets - 1] if resets else -math.inf
+        key = f"{step}/{count}/{resets}/{last_tick}"
+        if key == cached_key:
+            return key, None
+        result = []
+        previous_pair = None
+        by_time = itemgetter(0)
+        for tick in range(max(0, last_tick - count + 1), last_tick + 1):
+            stamp = tick * step
+            if stamp < segment_start:
+                continue
+            pi = bisect_right(self.positions, stamp, key=by_time) - 1
+            ai = bisect_right(self.poses, stamp, key=by_time) - 1
+            if pi < 0 or ai < 0 or previous_pair == (pi, ai):
+                continue
+            pt, pos = self.positions[pi]
+            at, pose = self.poses[ai]
+            if pos[1] is None or min(pt, at) < segment_start or stamp - min(pt, at) > self.GHOST_SAMPLE_AGE:
+                continue
+            norm = math.hypot(*pose[1:5])
+            result.append([stamp, *pos[1:4], *(v / norm for v in pose[1:5])])
+            previous_pair = (pi, ai)
+        return key, result
+
 
 def serve_timeline(path, requested_system):
     timeline = ReplayTimeline(replay_events(path, requested_system))
     emit(["open", timeline.system, timeline.duration])
     for command in sys.stdin:
-        revision, previous, target = json.loads(command)
+        revision, previous, target, *ghost_settings = json.loads(command)
         target = min(timeline.duration, max(0.0, target))
         reset, rows = timeline.frame(previous, target)
-        emit(["frame", revision, target, reset, rows])
+        frame = ["frame", revision, target, reset, rows]
+        if ghost_settings:
+            frame.extend(timeline.ghost_frames(target, *ghost_settings))
+        emit(frame)
 
 
 def play(path, requested_system=0):
