@@ -2,6 +2,7 @@
 import argparse
 import base64
 import errno
+import json
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtWidgets import QApplication, QMessageBox
 from pymavlink.dialects.v20 import common
 from live_telemetry import Telemetry
+from flight_history import HistoryProvider
 from log_process import ModelLogReader
 
 MODEL_DIR = (Path(__file__).with_name("model") if getattr(sys, "frozen", False)
@@ -66,10 +68,12 @@ class LocalForward:
 
 
 class RosSsh:
-    def __init__(self, host, telemetry):
+    def __init__(self, host, telemetry, references_only=False):
         if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", host):
             raise ValueError("请输入 SSH 主机名或 SSH 配置中的别名")
         self.telemetry = telemetry
+        self.references_only = references_only
+        self.received_reference = False
         self.decoder = common.MAVLink(None)
         self.decoder.robust_parsing = True
         self.process = QProcess()
@@ -77,11 +81,16 @@ class RosSsh:
         self.process.readyReadStandardError.connect(self.read_error)
         self.process.finished.connect(self.disconnected)
         self.process.errorOccurred.connect(self.disconnected)
-        self.telemetry.window.setProperty("inputName", "鲁班猫 SSH  ·  " + host)
+        if references_only:
+            self.telemetry.window.setProperty("referenceLinkStatus", "正在连接鲁班猫")
+        else:
+            self.telemetry.window.setProperty("inputName", "鲁班猫 SSH  ·  " + host)
         script = Path(__file__).with_name("ros_attitude.py").read_bytes()
         encoded = base64.b64encode(script).decode("ascii")
         code = f"import base64; exec(compile(base64.b64decode('{encoded}'), '<observer>', 'exec'))"
         shell = "source /opt/ros/noetic/setup.bash && exec python3 -u -c " + shlex.quote(code)
+        if references_only:
+            shell += " --reference-only"
         self.process.start("ssh", ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
                                    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
                                    host, "bash -lc " + shlex.quote(shell)])
@@ -89,7 +98,13 @@ class RosSsh:
     def read_frames(self):
         while self.process.canReadLine():
             line = bytes(self.process.readLine()).strip()
-            if line.startswith(b"MAV "):
+            if line.startswith(b"REF "):
+                vehicle, stamp, n, e, d, segment = json.loads(line[4:])
+                self.telemetry.receive_mpc(vehicle, stamp, n, e, d, segment)
+                if self.references_only and not self.received_reference:
+                    self.received_reference = True
+                    self.telemetry.window.setProperty("referenceLinkStatus", "已连接鲁班猫")
+            elif line.startswith(b"MAV ") and not self.references_only:
                 packet = bytes.fromhex(line[4:].decode("ascii"))
                 for msg in self.decoder.parse_buffer(packet) or ():
                     self.telemetry.receive(msg)
@@ -101,7 +116,10 @@ class RosSsh:
 
     def disconnected(self, *_):
         self.read_frames()
-        self.telemetry.disconnect("SSH 已断开")
+        if self.references_only:
+            self.telemetry.window.setProperty("referenceLinkStatus", "参考 SSH 已断开")
+        else:
+            self.telemetry.disconnect("SSH 已断开")
 
     def tick(self):
         self.telemetry.present()
@@ -111,7 +129,8 @@ class RosSsh:
         if self.process.state() != QProcess.ProcessState.NotRunning and not self.process.waitForFinished(600):
             self.process.kill()
             self.process.waitForFinished(600)
-        self.telemetry.disconnect()
+        if not self.references_only:
+            self.telemetry.disconnect()
 
 
 def main():
@@ -139,9 +158,22 @@ def main():
     documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
     directory = args.flights_dir or Path(documents) / "轨迹姿态3D回放" / "航段"
     telemetry = Telemetry(window, args.system_id, directory.resolve())
+    history_provider = HistoryProvider(telemetry.history, app)
+    window.setProperty("historyProvider", history_provider)
+    app.aboutToQuit.connect(history_provider.close)
     source = None
+    reference_link = None
     timer = QTimer()
     timer.setTimerType(Qt.TimerType.PreciseTimer)
+
+    def set_reference_link(enabled):
+        nonlocal reference_link
+        if reference_link is not None:
+            reference_link.close()
+            reference_link = None
+        window.setProperty("referenceLinkStatus", "")
+        if enabled:
+            reference_link = RosSsh("lubancat", telemetry, references_only=True)
 
     def start_live():
         nonlocal source
@@ -157,11 +189,14 @@ def main():
             window.setProperty("inputName", str(error))
             return
         window.setProperty("inputIssue", "")
+        window.setProperty("canConnectReference", not args.ssh)
         timer.timeout.connect(source.tick)
         timer.start(16)
         app.aboutToQuit.connect(source.close)
 
     window.liveRequested.connect(start_live)
+    window.referenceLinkRequested.connect(set_reference_link)
+    app.aboutToQuit.connect(lambda: set_reference_link(False))
     window.show()
     if args.log:
         window.openReplay(QUrl.fromLocalFile(str(args.log.resolve())))

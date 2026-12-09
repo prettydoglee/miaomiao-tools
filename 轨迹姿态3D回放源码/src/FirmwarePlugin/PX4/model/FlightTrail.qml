@@ -12,7 +12,7 @@ Node {
     property bool hasPoints: false
     property vector3d minimum: Qt.vector3d(0, 0, 0)
     property vector3d maximum: Qt.vector3d(0, 0, 0)
-    readonly property color stroke: "#52e5bb"
+    property color stroke: "#52e5bb"
 
     DefaultMaterial {
         id: ink
@@ -65,6 +65,7 @@ Node {
         tipMesh.positions = strip(anchor, p)
     }
     function appendPoint(p) {
+        if (anchor !== null && tip !== null && anchor.fuzzyEquals(p, 0.000001) && tip.fuzzyEquals(p, 0.000001)) return
         if (!hasPoints) {
             minimum = maximum = p
             hasPoints = true

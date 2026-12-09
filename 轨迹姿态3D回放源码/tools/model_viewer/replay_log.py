@@ -29,9 +29,15 @@ def flight_mode(msg):
 
 
 def mav_event(msg):
+    kind = msg.get_type()
+    if (kind == "DEBUG_VECT" and msg.get_srcComponent() == common.MAV_COMP_ID_ONBOARD_COMPUTER
+            and msg.name == "MPC_REF"):
+        return reference_event((msg.x, msg.y, msg.z), "MPC 参考")
     if msg.get_srcComponent() != common.MAV_COMP_ID_AUTOPILOT1:
         return None
-    kind = msg.get_type()
+    if kind == "POSITION_TARGET_LOCAL_NED":
+        valid = msg.coordinate_frame == common.MAV_FRAME_LOCAL_NED and not (msg.type_mask & 7)
+        return reference_event((msg.x, msg.y, msg.z) if valid else (None, None, None), "飞控位置目标")
     if kind == "LOCAL_POSITION_NED":
         xyz = (msg.x, msg.y, msg.z)
         return ("position", *(xyz if all(map(math.isfinite, xyz)) else (None, None, None)), False)
@@ -46,40 +52,66 @@ def mav_event(msg):
     return ("pose", *quat, msg.rollspeed, msg.pitchspeed, msg.yawspeed, kind == "ATTITUDE_QUATERNION")
 
 
+def reference_event(xyz, source, segment=""):
+    valid = all(v is not None and math.isfinite(v) for v in xyz)
+    return ("reference", *(xyz if valid else (None, None, None)), source, segment)
+
+
 def tlog_events(path):
     with closing(mavutil.mavlogfile(str(path))) as log:
+        last_mpc = {}
         while (msg := log.recv_match()) is not None:
             event = mav_event(msg)
             if event:
-                yield msg._timestamp, msg.get_srcSystem(), event
+                vehicle = msg.get_srcSystem()
+                if event[0] == "reference":
+                    if event[4] == "MPC 参考":
+                        last_mpc[vehicle] = msg._timestamp
+                    elif msg._timestamp - last_mpc.get(vehicle, -math.inf) <= 2:
+                        continue
+                yield msg._timestamp, vehicle, event
 
 
-def bag_events(path):
+def bag_events(path, references=True):
     from rosbags.rosbag1 import Reader
     from rosbags.typesys import Stores, get_types_from_msg, get_typestore
-    from ros_attitude import wire_bytes
+    from ros_attitude import mpc_reference, wire_bytes
 
     with Reader(path) as bag:
         connections = [c for c in bag.connections if c.topic == "/mavlink/from" and c.msgtype == "mavros_msgs/msg/Mavlink"]
         if not connections:
             raise ValueError("这个 bag 没有 /mavlink/from 飞控遥测话题。")
+        debug = [c for c in bag.connections if references and c.topic == "/mpc/debug" and
+                 c.msgtype in ("tandem_msgs/msg/PilotDebug", "tandem_msgs/msg/SimpleMpcDebug")]
         store = get_typestore(Stores.ROS1_NOETIC)
-        store.register(get_types_from_msg(connections[0].msgdef.data, connections[0].msgtype))
+        for c in [connections[0], *debug]:
+            store.register(get_types_from_msg(c.msgdef.data, c.msgtype))
         decoder = common.MAVLink(None)
         decoder.robust_parsing = True
-        for conn, ns, raw in bag.messages(connections=connections):
+        systems = set()
+        for conn, ns, raw in bag.messages(connections=connections + debug):
             ros = store.deserialize_ros1(raw, conn.msgtype)
-            if ros.framing_status == 1 and ros.compid == 1 and ros.msgid in (0, 30, 31, 32):
+            if conn.topic == "/mpc/debug":
+                if len(systems) == 1:
+                    n, e, d, segment = mpc_reference(ros)
+                    yield ns * 1e-9, next(iter(systems)), ("reference", n, e, d, "MPC 参考", segment)
+                continue
+            if ros.framing_status == 1 and ros.compid == 1 and ros.msgid in (0, 30, 31, 32, 85):
+                systems.add(ros.sysid)
+                if ros.msgid == 85 and (debug or not references):
+                    continue
                 msg = decoder.parse_char(wire_bytes(ros))
                 event = mav_event(msg) if msg is not None else None
                 if event:
                     yield ns * 1e-9, ros.sysid, event
 
 
-def ulg_events(path):
+def ulg_events(path, *, raw_rates=False):
     from pyulog import ULog
 
     names = ["vehicle_attitude", "vehicle_angular_velocity", "vehicle_status", "vehicle_local_position"]
+    if not raw_rates:
+        names += ["trajectory_setpoint", "vehicle_local_position_setpoint"]
     log = ULog(str(path), names)
     data = {d.name: d.data for d in log.data_list if d.multi_id == 0}
     if "vehicle_attitude" not in data:
@@ -124,7 +156,28 @@ def ulg_events(path):
             valid = all(flag[i] for flag in flags) and all(map(math.isfinite, xyz))
             yield int(stamp) * 1e-6, sysid, ("position", *(xyz if valid else (None, None, None)), reset)
 
-    yield from heapq.merge(modes(), positions(), poses(), key=lambda sample: sample[0])
+    def references():
+        import numpy as np
+        for name, axes in (("trajectory_setpoint", [f"position[{k}]" for k in range(3)]),
+                           ("vehicle_local_position_setpoint", ["x", "y", "z"])):
+            target = data.get(name, {})
+            if not all(key in target for key in axes):
+                continue
+            xyz = np.column_stack([target[key] for key in axes])
+            if not np.any(np.isfinite(xyz).all(axis=1)):
+                continue
+            for stamp, point in zip(target["timestamp"], xyz):
+                yield int(stamp) * 1e-6, sysid, reference_event(tuple(map(float, point)), "飞控位置目标")
+            return
+
+    def rates():
+        for i, stamp in enumerate(velocity.get("timestamp", ())):
+            yield int(stamp) * 1e-6, sysid, ("rates", *(float(velocity[f"xyz[{k}]"][i]) for k in range(3)))
+
+    if raw_rates:
+        yield from heapq.merge(rates(), poses(), key=lambda sample: sample[0])
+    else:
+        yield from heapq.merge(modes(), positions(), poses(), references(), key=lambda sample: sample[0])
 
 
 def emit(event):
@@ -140,6 +193,7 @@ def play(path, requested_system=0):
     system = requested_system
     preceding_mode = {}
     preceding_position = {}
+    preceding_reference = {}
     for stamp, sysid, event in reader(path):
         if system and sysid != system:
             continue
@@ -148,6 +202,9 @@ def play(path, requested_system=0):
                 continue
             event = (*event[:5], *(n if n is not None and math.isfinite(n) else None for n in event[5:8]), event[8])
         if origin is None:
+            if event[0] == "reference":
+                preceding_reference[sysid] = (stamp, event)
+                continue
             if event[0] == "mode":
                 preceding_mode[sysid] = (stamp, event)
                 continue
@@ -161,6 +218,10 @@ def play(path, requested_system=0):
                 pos_stamp, position = preceding_position[sysid]
                 if stamp - pos_stamp <= 2:
                     emit((*position, max(0, stamp - pos_stamp) * 1000))
+            if sysid in preceding_reference:
+                ref_stamp, reference = preceding_reference[sysid]
+                if stamp - ref_stamp <= 2:
+                    emit(reference)
             if sysid in preceding_mode:
                 mode_stamp, mode = preceding_mode[sysid]
                 if stamp - mode_stamp <= 4 or path.suffix.lower() == ".ulg":

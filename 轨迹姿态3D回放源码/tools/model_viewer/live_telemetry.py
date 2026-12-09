@@ -6,8 +6,10 @@ from threading import Lock
 import time
 
 from PySide6.QtCore import QUrl
+from pymavlink.dialects.v20 import common
 
 from flight_recorder import FlightRecorder, HEARTBEAT_TIMEOUT
+from flight_history import MeasurementHistory
 from replay_log import mav_event
 
 
@@ -17,9 +19,12 @@ class LiveState:
     mode: tuple | None = None
     pose: tuple | None = None
     position: tuple | None = None
+    reference: tuple | None = None
     poses: int = 0
     positions: int = 0
     breaks: int = 0
+    references: int = 0
+    reference_breaks: int = 0
     recording: bool = False
     status: str = ""
     latest: Path | None = None
@@ -31,7 +36,12 @@ class Telemetry:
         self.window = window
         self.system_id = system_id
         self.recorder = FlightRecorder(directory, system_id)
+        self.history = MeasurementHistory()
         self._lock = Lock()
+        self._ingest = Lock()
+        self._reference_encoder = common.MAVLink(None, srcComponent=common.MAV_COMP_ID_ONBOARD_COMPUTER)
+        self._reference_segment = None
+        self._last_mpc = -math.inf
         self._state = LiveState(status=self.recorder.status, latest=self.recorder.latest)
         self._last_quaternion = None
         self._latest = None
@@ -44,7 +54,30 @@ class Telemetry:
         self.present()
 
     def receive(self, msg, now=None):
-        """Called only by the input source. Never touch a Qt object here."""
+        """The optional ROS reference and QGC input share one ordered recorder."""
+        with self._ingest:
+            self._receive(msg, now)
+
+    def receive_mpc(self, vehicle, stamp_us, n, e, d, segment):
+        # ROS reference points stay on this PC. A named debug record lets one
+        # self-contained tlog preserve them alongside the original FC frames.
+        with self._ingest:
+            if self.system_id is None or vehicle != self.system_id:
+                return
+            encoder = self._reference_encoder
+            encoder.srcSystem = vehicle
+            xyz = tuple(math.nan if v is None else float(v) for v in (n, e, d))
+            points = [xyz]
+            if self._reference_segment is not None and segment != self._reference_segment:
+                points.insert(0, (math.nan,) * 3)
+            self._reference_segment = segment
+            for point in points:
+                msg = encoder.debug_vect_encode(b"MPC_REF", stamp_us, *point)
+                msg.pack(encoder)
+                encoder.seq = (encoder.seq + 1) % 256
+                self._receive(msg)
+
+    def _receive(self, msg, now=None):
         vehicle = msg.get_srcSystem()
         if self.system_id is not None and vehicle != self.system_id:
             return
@@ -52,12 +85,19 @@ class Telemetry:
         if event is None:
             return
         if self.system_id is None:
+            if event[0] == "reference":
+                return
             self.system_id = vehicle
             self.recorder.select_vehicle(vehicle)
         now = time.monotonic() if now is None else now
         kind = event[0]
         valid_pose = kind == "pose" and 0.5 <= math.hypot(*event[1:5]) <= 1.5
         self.recorder.accept(msg, kind, now, valid_pose)
+        if kind == "reference":
+            if event[4] == "MPC 参考":
+                self._last_mpc = now
+            elif now - self._last_mpc <= 2:
+                return
         use_pose = valid_pose
         if valid_pose:
             boot_ms = msg.time_boot_ms
@@ -68,6 +108,8 @@ class Telemetry:
                 # Signed difference across the 32-bit boot clock rollover.
                 age_ms = (boot_ms - quat_ms + 2**31) % 2**32 - 2**31
                 use_pose = now - arrived >= 0.05 or age_ms > 50
+        if valid_pose:
+            self.history.pose(now, event)
         with self._lock:
             state = self._state
             state.vehicle = vehicle
@@ -75,6 +117,12 @@ class Telemetry:
             state.recording = self.recorder.recording
             if kind == "mode":
                 state.mode = (now, event)
+            elif kind == "reference":
+                if event[1] is None or (state.reference and
+                        (now - state.reference[0] > 2 or state.reference[1][4:] != event[4:])):
+                    state.reference_breaks += 1
+                state.reference = (now, event)
+                state.references += 1
             elif kind == "position":
                 if event[1] is None or (state.position and now - state.position[0] > 2):
                     state.breaks += 1
@@ -85,15 +133,18 @@ class Telemetry:
                 state.poses += 1
 
     def disconnect(self, issue=""):
-        self.recorder.disconnect()
-        self._last_quaternion = None
-        with self._lock:
-            state = self._state
-            state.status, state.latest = self.recorder.status, self.recorder.latest
-            state.recording = False
-            state.issue = issue
-            state.mode = state.pose = state.position = None
-            state.breaks += 1
+        with self._ingest:
+            self.recorder.disconnect()
+            self._last_quaternion = self._reference_segment = None
+            self._last_mpc = -math.inf
+            with self._lock:
+                state = self._state
+                state.status, state.latest = self.recorder.status, self.recorder.latest
+                state.recording = False
+                state.issue = issue
+                state.mode = state.pose = state.position = state.reference = None
+                state.breaks += 1
+                state.reference_breaks += 1
 
     def _set(self, name, value):
         if self._properties.get(name) != value:
@@ -102,6 +153,7 @@ class Telemetry:
 
     def resume_display(self):
         self._shown_poses = self._shown_positions = self._shown_breaks = -1
+        self._shown_refs = self._shown_ref_breaks = -1
         self._pose_time = self._position_time = None
 
     @staticmethod
@@ -154,3 +206,13 @@ class Telemetry:
                 xyz = (n if n is not None else math.nan for n in event[1:4])
                 self.window.applyPosition(*xyz, False, max(0.0, now - stamp) * 1000)
                 self._position_time = stamp if event[1] is not None else None
+        if self._shown_ref_breaks != state.reference_breaks:
+            if self._shown_ref_breaks >= 0:
+                self.window.breakLiveReference()
+            self._shown_ref_breaks = state.reference_breaks
+        if state.reference and self._shown_refs != state.references:
+            stamp, event = state.reference
+            self._shown_refs = state.references
+            if now - stamp <= 2:
+                xyz = (n if n is not None else math.nan for n in event[1:4])
+                self.window.applyReference(*xyz, *event[4:])

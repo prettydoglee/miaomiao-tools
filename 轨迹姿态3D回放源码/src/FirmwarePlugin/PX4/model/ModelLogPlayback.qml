@@ -68,6 +68,8 @@ QtObject {
                                      event[5] ?? NaN, event[6] ?? NaN, event[7] ?? NaN, event[8])
             } else if (event[0] === "position") {
                 window.applyPosition(event[1] ?? NaN, event[2] ?? NaN, event[3] ?? NaN, event[4], event[5] ?? 0)
+            } else if (event[0] === "reference") {
+                window.applyReference(event[1] ?? NaN, event[2] ?? NaN, event[3] ?? NaN, event[4], event[5])
             } else if (event[0] === "mode") {
                 modeText = event[1]
                 armText = event[2]

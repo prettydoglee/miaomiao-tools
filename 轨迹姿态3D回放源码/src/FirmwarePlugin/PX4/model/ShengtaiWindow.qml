@@ -24,9 +24,13 @@ Window {
     property url lastFlightUrl
     property string flightStatus: ""
     property string liveRates: ""
+    property bool canConnectReference: false
+    property string referenceLinkStatus: ""
+    signal referenceLinkRequested(bool enabled)
     property int liveAttitudeBlendMs: 0
     property int livePositionBlendMs: 0
     property int requestedSystem: 0
+    property var historyProvider: null
     readonly property bool replay: !!playback.active
     readonly property url replayFile: replay ? playback.active.fileUrl : ""
     readonly property bool replayEnded: playback.ended
@@ -38,7 +42,10 @@ Window {
     signal liveRequested()
     function openReplay(url) { playback.open(url) }
     function returnToLive() { playback.clear(); liveRequested() }
-    onClosing: playback.clear()
+    onClosing: { curves.close(); playback.clear() }
+    onReplayFileChanged: if (curves.visible) Qt.callLater(curves.selectSource)
+    onShownVehicleChanged: if (curves.visible) Qt.callLater(curves.selectSource)
+    HistoryWindow { id: curves; viewer: win }
     ModelLogPlayback {
         id: playback
         window: win
@@ -71,9 +78,38 @@ Window {
         category: "ShengtaiModel"
         property bool showPosition: true
         property bool showTrail: true
+        property bool showReference: false
     }
     property alias showPosition: features.showPosition
     property alias showTrail: features.showTrail
+    property alias showReference: features.showReference
+    property string referenceSource: ""
+    property string referenceSegment: ""
+    property double referenceTime: 0
+    property var pendingReference: null
+    function resetReference() {
+        referenceSource = referenceSegment = ""
+        referenceTime = 0
+        pendingReference = null
+        modelScene.clearReference()
+    }
+    function applyReference(north, east, down, source, segment) {
+        const now = Date.now()
+        if (![north, east, down].every(Number.isFinite)) {
+            if (referenceTime) modelScene.breakReference()
+            pendingReference = null
+            referenceTime = 0
+            return
+        }
+        if (referenceSource.length && source !== referenceSource) resetReference()
+        if (segment !== referenceSegment || (referenceTime && now - referenceTime > 2000)) modelScene.breakReference()
+        referenceTime = now
+        referenceSource = source
+        referenceSegment = segment
+        const point = Qt.vector3d(north, east, -down)
+        if (positionOrigin !== null) modelScene.addReference(point.minus(positionOrigin))
+        else pendingReference = point
+    }
     property var positionOrigin: null
     property bool positionRebasePending: false
     property vector3d localNeu: Qt.vector3d(0, 0, 0)
@@ -97,12 +133,16 @@ Window {
         offsetNeu = Qt.vector3d(0, 0, 0)
         positionTime = 0
         positionValid = false
+        resetReference()
         modelScene.clearTrail()
     }
     function pushPosition(north, east, down) {
         if (!replay) applyPosition(north, east, down, false, 0)
     }
     function breakLiveTrail() { if (!replay) modelScene.breakTrail() }
+    function breakLiveReference() {
+        if (!replay && referenceTime) { modelScene.breakReference(); pendingReference = null; referenceTime = 0 }
+    }
     function applyPosition(north, east, down, resetOrigin, ageMs = 0) {
         if (resetOrigin) positionRebasePending = true
         clockMs = Date.now()
@@ -118,9 +158,13 @@ Window {
         const sample = Qt.vector3d(north, east, -down)
         localNeu = sample
         if (positionOrigin === null || positionRebasePending) {
+            if (positionRebasePending) resetReference()
             modelScene.clearTrail()
             positionOrigin = sample
             positionRebasePending = false
+            if (pendingReference !== null && clockMs - referenceTime <= 2000)
+                modelScene.addReference(pendingReference.minus(positionOrigin))
+            pendingReference = null
         }
         offsetNeu = sample.minus(positionOrigin)
         modelScene.addTrailPoint(offsetNeu)
@@ -158,6 +202,33 @@ Window {
     Timer { interval: 200; repeat: true; running: win.visible && !win.replayEnded; onTriggered: win.clockMs = Date.now() }
 
     component Caption: Text { color: "#a0b6c0"; font.pixelSize: 13 }
+    component MetricButton: AbstractButton {
+        id: metric
+        required property int channel
+        required property string titleText
+        required property string valueText
+        property bool angle: channel < 3
+        objectName: "metric" + channel
+        width: parent.width
+        implicitHeight: angle ? 57 : 27
+        enabled: !!win.historyProvider
+        Accessible.name: titleText + "变化曲线"
+        hoverEnabled: true
+        onClicked: curves.openMetric(channel)
+        ToolTip.visible: hovered; ToolTip.delay: 450; ToolTip.text: "查看" + titleText + "整段曲线"
+        background: Rectangle { radius: 4; color: metric.hovered || metric.activeFocus ? "#233944" : "transparent" }
+        contentItem: Column {
+            leftPadding: 5
+            Text {
+                visible: metric.angle; text: metric.titleText + " (°)" + (metric.enabled ? "  ↗" : "")
+                color: "#a0b6c0"; font.pixelSize: 13
+            }
+            Text {
+                text: metric.angle ? metric.valueText : metric.titleText + "   " + metric.valueText + " °/s" + (metric.enabled ? "  ↗" : "")
+                color: metric.angle ? "#f0f6f7" : "#a0c9c1"; font.pixelSize: metric.angle ? 30 : 14
+            }
+        }
+    }
     component ViewButton: Button {
         id: viewButton
         implicitHeight: 32
@@ -249,6 +320,24 @@ Window {
                         checked: win.showTrail
                         onTriggered: win.showTrail = checked
                     }
+                    MenuItem {
+                        objectName: "showReferenceItem"
+                        text: "显示参考轨迹"
+                        enabled: win.showPosition
+                        checkable: true
+                        checked: win.showReference
+                        onTriggered: win.showReference = checked
+                    }
+                    MenuItem {
+                        visible: win.canConnectReference && !win.replay
+                        height: visible ? implicitHeight : 0
+                        text: "从鲁班猫读取 MPC 参考"
+                        checkable: true
+                        onTriggered: {
+                            if (checked) { win.showPosition = true; win.showReference = true }
+                            win.referenceLinkRequested(checked)
+                        }
+                    }
                 }
             }
         }
@@ -266,7 +355,9 @@ Window {
                 positionBlendMs: win.replay ? 0 : win.livePositionBlendMs
                 positionActive: win.showPosition && win.positionOrigin !== null
                 originHeight: win.positionOrigin === null ? 0 : win.positionOrigin.z
+                measuredHeight: win.positionOrigin !== null ? win.localNeu.z : NaN
                 showTrail: win.showTrail
+                showReference: win.showReference
             }
             Row {
                 anchors { left: parent.left; top: parent.top; margins: 18 }
@@ -278,13 +369,25 @@ Window {
                     width: 14; height: 3; radius: 1; color: "#52e5bb"; anchors.verticalCenter: parent.verticalCenter
                 }
                 Caption { visible: modelScene.positionActive && win.showTrail; text: "实测航迹" }
+                Rectangle {
+                    visible: win.showPosition && win.showReference
+                    width: 14; height: 3; radius: 1; color: "#dca8ff"; anchors.verticalCenter: parent.verticalCenter
+                }
+                Caption {
+                    visible: win.showPosition && win.showReference
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                    text: (win.referenceSource.length ? win.referenceSource :
+                          (win.replayEnded ? "无参考位置" : "等待参考位置")) +
+                          (!win.replay && win.referenceLinkStatus.length ? " · " + win.referenceLinkStatus : "")
+                }
             }
             Row {
                 anchors { right: parent.right; top: parent.top; margins: 14 }
                 spacing: 5
                 ViewButton {
                     objectName: "trailOverview"
-                    visible: modelScene.positionActive && win.showTrail
+                    visible: modelScene.positionActive && (win.showTrail || (win.showReference && modelScene.referenceExtent))
                     text: modelScene.overview ? "跟随飞机" : "航迹全览"
                     implicitWidth: 80
                     onClicked: { modelScene.overview = !modelScene.overview; modelScene.distance = 345 }
@@ -303,7 +406,9 @@ Window {
             }
             Caption {
                 anchors { right: parent.right; bottom: parent.bottom; margins: 16 }
-                text: "拖动旋转视角  ·  滚轮缩放"
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+                text: win.positionOrigin === null ? "地面预览 · 等待局部位置" : "拖动旋转视角  ·  滚轮缩放"
             }
         }
         Rectangle {
@@ -346,14 +451,8 @@ Window {
                     required property string modelData
                     width: (metrics.width - 2 * metrics.spacing) / 3
                     spacing: 2
-                    Caption { text: modelData + " (°)" }
-                    Text {
-                        color: "#f0f6f7"; font.pixelSize: 31
-                        text: win.number([win.roll, win.pitch, win.heading][index], index === 2)
-                    }
-                    Caption {
-                        text: ["机体 p", "机体 q", "机体 r"][index] + "   " + win.number(win.bodyRates[index], false) + " °/s"
-                    }
+                    MetricButton { channel: index; titleText: modelData; valueText: win.number([win.roll, win.pitch, win.heading][index], index === 2) }
+                    MetricButton { channel: index+3; titleText: ["机体 p", "机体 q", "机体 r"][index]; valueText: win.number(win.bodyRates[index], false) }
                 }
             }
         }

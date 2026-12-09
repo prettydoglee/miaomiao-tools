@@ -6,15 +6,30 @@ Item {
     property quaternion orientation: Qt.quaternion(1, 0, 0, 0)
     property bool positionActive: false
     property bool showTrail: true
+    property bool showReference: false
     property bool overview: false
-    readonly property bool fitTrail: overview && positionActive && showTrail && path.hasPoints
+    readonly property bool measuredExtent: showTrail && path.hasPoints
+    readonly property bool referenceExtent: showReference && reference.hasPoints
+    readonly property bool fitTrail: overview && positionActive && (measuredExtent || referenceExtent)
+    function extent(a, b, minimum) {
+        if (!measuredExtent) return b
+        if (!referenceExtent) return a
+        const pick = minimum ? Math.min : Math.max
+        return Qt.vector3d(pick(a.x, b.x), pick(a.y, b.y), pick(a.z, b.z))
+    }
+    readonly property vector3d trailMin: extent(path.minimum, reference.minimum, true)
+    readonly property vector3d trailMax: extent(path.maximum, reference.maximum, false)
     property int attitudeBlendMs: 0
     property int positionBlendMs: 0
     property vector3d displayedMetres: Qt.vector3d(0, 0, 0)
     property bool moving: false
     property real originHeight: 0
+    property real measuredHeight: NaN
     // The CAD mesh was baked at 0.155 scene units per millimetre.
     readonly property real unitsPerMetre: 155
+    readonly property real groundY: positionActive ? -originHeight * unitsPerMetre :
+                                   Number.isFinite(measuredHeight) ? -measuredHeight * unitsPerMetre : -108
+    readonly property real groundDistance: Math.abs(cameraFocus.y - groundY)
     readonly property vector3d modelOffset: positionActive ?
         displayedMetres.times(unitsPerMetre) : Qt.vector3d(0, 0, 0)
     function sceneMetres(neu) { return Qt.vector3d(neu.y, neu.z, -neu.x) }
@@ -52,14 +67,18 @@ Item {
         }
     }
     function breakTrail() { finishMove(); path.breakLine() }
+    function addReference(neu) { reference.appendPoint(sceneMetres(neu)) }
+    function breakReference() { reference.breakLine() }
+    function clearReference() { reference.clearTrail() }
     function clearTrail() {
         moving = false
         move.stop()
         displayedMetres = Qt.vector3d(0, 0, 0)
         path.clearTrail()
+        reference.clearTrail()
     }
     readonly property vector3d cameraFocus: {
-        if (fitTrail) return path.minimum.plus(path.maximum).times(0.5 * unitsPerMetre)
+        if (fitTrail) return trailMin.plus(trailMax).times(0.5 * unitsPerMetre)
         // Keep the camera still for small displacements and follow longer flights.
         const travel = modelOffset.length()
         const margin = distance * 0.12
@@ -67,11 +86,11 @@ Item {
     }
     readonly property real cameraDistance: {
         if (!fitTrail) return positionActive ? distance * 1.55 : distance
-        const radius = path.maximum.minus(path.minimum).length() * unitsPerMetre / 2 + 137
+        const radius = trailMax.minus(trailMin).length() * unitsPerMetre / 2 + 137
         const halfFov = Math.atan(Math.tan(21 * Math.PI / 180) * Math.min(1, width / Math.max(1, height)))
         return radius / Math.sin(halfFov) * 1.10 * distance / 345
     }
-    readonly property real gridStep: positionActive ? unitsPerMetre / 2 : 20
+    readonly property real gridStep: unitsPerMetre / 2
     readonly property int gridX: Math.round(cameraFocus.x / gridStep)
     readonly property int gridZ: Math.round(cameraFocus.z / gridStep)
     property real azimuth: 138
@@ -101,7 +120,7 @@ Item {
                 eulerRotation.x: -scene.elevation
                 PerspectiveCamera {
                     id: eye; z: scene.cameraDistance; clipNear: 1
-                    clipFar: Math.max(1600, scene.cameraDistance * 3); fieldOfView: 42
+                    clipFar: Math.max(1600, scene.cameraDistance * 3 + scene.groundDistance * 5); fieldOfView: 42
                 }
             }
         }
@@ -117,21 +136,35 @@ Item {
             scale: Qt.vector3d(scene.unitsPerMetre, scene.unitsPerMetre, scene.unitsPerMetre)
             visible: scene.showTrail && scene.positionActive
         }
+        FlightTrail {
+            id: reference
+            objectName: "referenceTrail"
+            stroke: "#dca8ff"
+            scale: path.scale
+            visible: scene.positionActive && scene.showReference
+            Model {
+                objectName: "referencePoint"
+                visible: reference.tip !== null
+                position: reference.tip ?? Qt.vector3d(0, 0, 0)
+                source: "#Sphere"
+                scale: Qt.vector3d(0.0010, 0.0010, 0.0010)
+                materials: DefaultMaterial { lighting: DefaultMaterial.NoLighting; diffuseColor: reference.stroke }
+            }
+        }
         Node {
             id: grid
             objectName: "referenceGrid"
             x: scene.gridX * scene.gridStep
             z: scene.gridZ * scene.gridStep
-            y: scene.positionActive ? -scene.originHeight * scene.unitsPerMetre : -108
+            y: scene.groundY
             Model {
                 id: ground
                 objectName: "zeroHeightGround"
-                visible: scene.positionActive
                 source: "#Rectangle"
                 eulerRotation.x: -90
                 // Keep metre-wide texture repeats aligned with world coordinates as the camera moves.
                 readonly property int metres: 2 * Math.ceil(Math.max(8,
-                    2 * scene.cameraDistance / scene.unitsPerMetre))
+                    (2 * scene.cameraDistance + 3 * scene.groundDistance) / scene.unitsPerMetre))
                 x: Math.round(grid.x / scene.unitsPerMetre) * scene.unitsPerMetre - grid.x
                 z: Math.round(grid.z / scene.unitsPerMetre) * scene.unitsPerMetre - grid.z
                 scale: Qt.vector3d(metres * scene.unitsPerMetre / 100, metres * scene.unitsPerMetre / 100, 1)
