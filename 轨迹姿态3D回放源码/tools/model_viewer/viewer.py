@@ -1,83 +1,68 @@
 """Show live aircraft attitude or replay a local flight log."""
 import argparse
 import base64
+import errno
 import os
 from pathlib import Path
 import re
 import shlex
 import socket
 import sys
-import time
+import threading
 
-from PySide6.QtCore import QProcess, QTimer, QUrl
+from PySide6.QtCore import QProcess, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QIcon
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtWidgets import QApplication, QMessageBox
 from pymavlink.dialects.v20 import common
+from live_telemetry import Telemetry
 from log_process import ModelLogReader
-from replay_log import mav_event
 
 MODEL_DIR = (Path(__file__).with_name("model") if getattr(sys, "frozen", False)
              else Path(__file__).resolve().parents[2] / "src/FirmwarePlugin/PX4/model")
 WINDOW = MODEL_DIR / "ShengtaiWindow.qml"
 
 
-class Telemetry:
-    def __init__(self, window, system_id):
-        self.window = window
-        self.system_id = system_id
-        self.last_heartbeat = None
-
-    def receive(self, msg):
-        event = mav_event(msg)
-        if event is None:
-            return
-        if self.system_id is None:
-            self.system_id = msg.get_srcSystem()
-        if msg.get_srcSystem() != self.system_id:
-            return
-        self.window.setProperty("vehicleId", self.system_id)
-        if event[0] == "position":
-            # QML uses NaN for an unavailable numeric sample.
-            self.window.pushPosition(*(n if n is not None else float("nan") for n in event[1:4]))
-        elif event[0] == "mode":
-            self.last_heartbeat = time.monotonic()
-            self.window.setProperty("modeText", event[1])
-            self.window.setProperty("armText", event[2])
-        else:
-            self.window.pushAttitude(*event[1:])
-
-    def expire_heartbeat(self):
-        if self.last_heartbeat is not None and time.monotonic() - self.last_heartbeat > 4:
-            self.window.setProperty("modeText", "")
-            self.window.setProperty("armText", "")
-            self.last_heartbeat = None
-
-
 class LocalForward:
     def __init__(self, port, telemetry):
         self.telemetry = telemetry
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.socket.bind(("127.0.0.1", port))
-        self.socket.setblocking(False)
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+            self.socket.bind(("127.0.0.1", port))
+            self.socket.settimeout(0.15)
+        except OSError:
+            self.socket.close()
+            raise
         self.decoder = common.MAVLink(None)
         self.decoder.robust_parsing = True
         self.telemetry.window.setProperty("inputName", f"QGC 数传转发  ·  127.0.0.1:{port}")
+        self.stopping = threading.Event()
+        self.worker = threading.Thread(target=self._receive, name="QGC telemetry", daemon=True)
+        self.worker.start()
+
+    def _receive(self):
+        issue = ""
+        try:
+            while not self.stopping.is_set():
+                try:
+                    data = self.socket.recv(65535)
+                except TimeoutError:
+                    continue
+                for msg in self.decoder.parse_buffer(data) or ():
+                    self.telemetry.receive(msg)
+        except OSError as error:
+            issue = f"数传接收中断 · {error}"
+        finally:
+            self.socket.close()
+            self.telemetry.disconnect(issue)
 
     def tick(self):
-        # Bound the work per GUI tick even if a sender floods the local socket.
-        until = time.monotonic() + 0.008
-        while time.monotonic() < until:
-            try:
-                data = self.socket.recv(65535)
-            except BlockingIOError:
-                break
-            for msg in self.decoder.parse_buffer(data) or ():
-                self.telemetry.receive(msg)
-        self.telemetry.expire_heartbeat()
+        self.telemetry.present()
 
     def close(self):
-        self.socket.close()
+        self.stopping.set()
+        self.worker.join()
 
 
 class RosSsh:
@@ -115,18 +100,18 @@ class RosSsh:
             print(detail, file=sys.stderr, flush=True)
 
     def disconnected(self, *_):
-        self.telemetry.window.setProperty("inputIssue", "SSH 已断开")
-        self.telemetry.window.setProperty("armText", "")
-        self.telemetry.window.setProperty("modeText", "")
+        self.read_frames()
+        self.telemetry.disconnect("SSH 已断开")
 
     def tick(self):
-        self.telemetry.expire_heartbeat()
+        self.telemetry.present()
 
     def close(self):
         self.process.closeWriteChannel()
         if self.process.state() != QProcess.ProcessState.NotRunning and not self.process.waitForFinished(600):
             self.process.kill()
             self.process.waitForFinished(600)
+        self.telemetry.disconnect()
 
 
 def main():
@@ -135,6 +120,7 @@ def main():
     parser.add_argument("--port", type=int, default=14445, choices=range(1, 65536), metavar="PORT")
     parser.add_argument("--system-id", type=int, choices=range(1, 256), metavar="ID")
     parser.add_argument("--ssh", metavar="HOST", help="Read /mavlink/from over an existing LubanCat SSH connection")
+    parser.add_argument("--flights-dir", type=Path, metavar="DIR", help="Folder for automatically recorded flight clips")
     args = parser.parse_args()
     os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
     app = QApplication(sys.argv[:1])
@@ -150,23 +136,29 @@ def main():
         return 1
     window = engine.rootObjects()[0]
     window.setProperty("requestedSystem", args.system_id or 0)
-    telemetry = Telemetry(window, args.system_id)
+    documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    directory = args.flights_dir or Path(documents) / "轨迹姿态3D回放" / "航段"
+    telemetry = Telemetry(window, args.system_id, directory.resolve())
     source = None
     timer = QTimer()
+    timer.setTimerType(Qt.TimerType.PreciseTimer)
 
     def start_live():
         nonlocal source
+        telemetry.resume_display()
         if source is not None:
             return
         try:
             source = RosSsh(args.ssh, telemetry) if args.ssh else LocalForward(args.port, telemetry)
         except (OSError, ValueError) as error:
-            window.setProperty("inputIssue", "实时连接不可用")
+            in_use = getattr(error, "errno", None) in (errno.EADDRINUSE, 10048)
+            issue = f"端口 {args.port} 已占用，请关闭旧的实时查看器" if in_use else "实时连接不可用"
+            window.setProperty("inputIssue", issue)
             window.setProperty("inputName", str(error))
             return
         window.setProperty("inputIssue", "")
         timer.timeout.connect(source.tick)
-        timer.start(15)
+        timer.start(16)
         app.aboutToQuit.connect(source.close)
 
     window.liveRequested.connect(start_live)

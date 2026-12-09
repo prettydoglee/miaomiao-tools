@@ -19,6 +19,13 @@ Window {
     property string armText: ""
     property string inputName: ""
     property string inputIssue: ""
+    property bool captureEnabled: false
+    property url flightDirectory
+    property url lastFlightUrl
+    property string flightStatus: ""
+    property string liveRates: ""
+    property int liveAttitudeBlendMs: 0
+    property int livePositionBlendMs: 0
     property int requestedSystem: 0
     readonly property bool replay: !!playback.active
     readonly property url replayFile: replay ? playback.active.fileUrl : ""
@@ -78,6 +85,7 @@ Window {
         !positionValid ? "定位无效" : !positionFresh ? "位置中断" : ""
 
     function resetModel() {
+        liveAttitudeBlendMs = livePositionBlendMs = 0
         lastSample = 0
         lastQuaternion = 0
         sceneRotation = Qt.quaternion(1, 0, 0, 0)
@@ -94,6 +102,7 @@ Window {
     function pushPosition(north, east, down) {
         if (!replay) applyPosition(north, east, down, false, 0)
     }
+    function breakLiveTrail() { if (!replay) modelScene.breakTrail() }
     function applyPosition(north, east, down, resetOrigin, ageMs = 0) {
         if (resetOrigin) positionRebasePending = true
         clockMs = Date.now()
@@ -119,12 +128,13 @@ Window {
     function pushAttitude(w, x, y, z, p, q, r, fromQuaternion) {
         if (!replay) applyAttitude(w, x, y, z, p, q, r, fromQuaternion)
     }
-    function applyAttitude(w, x, y, z, p, q, r, fromQuaternion) {
+    function applyAttitude(w, x, y, z, p, q, r, fromQuaternion, ageMs = 0, sourceSelected = false) {
         const now = Date.now()
+        const sampleTime = now - ageMs
         const norm = Math.hypot(w, x, y, z)
         if (!isFinite(norm) || norm < 0.5 || norm > 1.5) return
-        if (!fromQuaternion && lastQuaternion > 0 && now - lastQuaternion < 1000) return
-        if (fromQuaternion) lastQuaternion = now
+        if (!sourceSelected && !fromQuaternion && lastQuaternion > 0 && sampleTime - lastQuaternion < 50) return
+        if (fromQuaternion) lastQuaternion = sampleTime
         w /= norm; x /= norm; y /= norm; z /= norm
         // Body FRD and world NED are both mapped to Qt (east, up, south).
         sceneRotation = Qt.quaternion(w, y, -z, -x)
@@ -137,7 +147,7 @@ Window {
         heading = vertical ? NaN : (yaw + 360) % 360
         bodyRates = [p * deg, q * deg, r * deg]
         quaternionSource = fromQuaternion
-        lastSample = now
+        lastSample = sampleTime
         clockMs = now
     }
     function number(value, angle) {
@@ -154,7 +164,7 @@ Window {
         implicitWidth: 55
         contentItem: Text {
             text: viewButton.text; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
-            color: "#d7e4e8"; font.pixelSize: 13
+            color: viewButton.enabled ? "#d7e4e8" : "#71828a"; font.pixelSize: 13
         }
         background: Rectangle {
             color: viewButton.down ? "#39525f" : (viewButton.hovered ? "#2c424d" : "#1d303b")
@@ -196,11 +206,20 @@ Window {
             Layout.leftMargin: 18; Layout.rightMargin: 18; Layout.bottomMargin: 10
             spacing: 8
             ViewButton { objectName: "pickLog"; text: "选择日志回放"; implicitWidth: 106; onClicked: logPicker.open() }
+            ViewButton {
+                objectName: "replayLastFlight"; text: "回放最近航段"; implicitWidth: 108
+                visible: win.captureEnabled
+                enabled: win.lastFlightUrl.toString().length > 0
+                onClicked: win.openReplay(win.lastFlightUrl)
+            }
             ViewButton { objectName: "restartLog"; text: "重新播放"; implicitWidth: 78; visible: win.replay; onClicked: win.openReplay(win.replayFile) }
             ViewButton { text: "返回实时"; implicitWidth: 78; visible: win.replay || !!playback.pending; onClicked: win.returnToLive() }
             Caption {
-                Layout.fillWidth: true; elide: Text.ElideMiddle
-                text: playback.pending ? "正在读取  " + playback.pending.fileName : ""
+                Layout.fillWidth: true; Layout.minimumWidth: 0; elide: Text.ElideRight
+                text: playback.pending ? "正在读取  " + playback.pending.fileName : win.flightStatus
+                ToolTip.visible: statusHover.hovered && truncated
+                ToolTip.text: text
+                HoverHandler { id: statusHover }
             }
             ViewButton {
                 objectName: "featuresButton"
@@ -209,6 +228,12 @@ Window {
                 Menu {
                     id: featureMenu
                     y: parent.height
+                    MenuItem {
+                        text: "选择已存航段…"
+                        visible: win.captureEnabled
+                        height: visible ? implicitHeight : 0
+                        onTriggered: { logPicker.currentFolder = win.flightDirectory; logPicker.open() }
+                    }
                     MenuItem {
                         objectName: "showPositionItem"
                         text: "显示 XYZ 位置"
@@ -237,8 +262,9 @@ Window {
                 objectName: "aircraftScene"
                 anchors.fill: parent
                 orientation: win.sceneRotation
+                attitudeBlendMs: win.replay ? 0 : win.liveAttitudeBlendMs
+                positionBlendMs: win.replay ? 0 : win.livePositionBlendMs
                 positionActive: win.showPosition && win.positionOrigin !== null
-                offsetNeu: win.offsetNeu
                 originHeight: win.positionOrigin === null ? 0 : win.positionOrigin.z
                 showTrail: win.showTrail
             }
@@ -269,10 +295,11 @@ Window {
             }
             Caption {
                 anchors { left: parent.left; bottom: parent.bottom; margins: 16 }
-                text: !win.lastSample ? (win.shownMode.length ? "已收到心跳 · 等待飞控姿态" : "模型预览 · 尚未收到飞控姿态") :
+                text: (!win.lastSample ? (win.shownMode.length ? "已收到心跳 · 等待飞控姿态" : "模型预览 · 尚未收到飞控姿态") :
                       (win.fresh && !isFinite(win.heading) ? "机头接近垂直 · 滚转与航向无法独立读出" :
                       (win.replay && playback.fileName.toLowerCase().endsWith(".ulg") ? "vehicle_attitude" :
-                       win.quaternionSource ? "ATTITUDE_QUATERNION" : "ATTITUDE"))
+                       win.quaternionSource ? "ATTITUDE_QUATERNION" : "ATTITUDE"))) +
+                      (!win.replay && win.liveRates.length ? "  ·  " + win.liveRates : "")
             }
             Caption {
                 anchors { right: parent.right; bottom: parent.bottom; margins: 16 }

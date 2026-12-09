@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QSettings, QUrl
 from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterType
 from PySide6.QtQuick import QQuickItem
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -66,6 +67,33 @@ class FlightTrailTest(unittest.TestCase):
         self.window.applyPosition(200, -300, 0, True, 0)
         self.assertEqual(self.trail.property("segmentCount"), 0)
         self.assertVector(self.body.property("position"), (0, 0, 0))
+
+    def test_live_model_and_trail_move_together_between_measurements(self):
+        self.window.show()
+        QTest.qWaitForWindowExposed(self.window)
+        self.window.pushPosition(0, 0, 0)
+        self.window.setProperty("livePositionBlendMs", 100)
+        self.window.setProperty("liveAttitudeBlendMs", 100)
+        self.window.pushPosition(0, 1, 0)
+        self.window.pushAttitude(0.70710678, 0, 0, 0.70710678, 0, 0, 0, True)
+        positions = []
+        rotations = []
+        for _ in range(16):
+            QTest.qWait(10)
+            x = self.body.property("position").x()
+            self.assertAlmostEqual(x / 155, self.trail.property("tip").x(), places=4)
+            positions.append(x)
+            rotations.append(self.body.property("rotation").scalar())
+        self.assertTrue(any(0 < x < 155 for x in positions))
+        self.assertTrue(any(0.708 < w < 0.999 for w in rotations))
+        self.assertAlmostEqual(positions[-1], 155)
+        self.assertEqual(self.trail.property("segmentCount"), 1)
+        self.window.pushPosition(0, 10, 0)
+        self.window.resetModel()
+        QTest.qWait(130)
+        self.assertEqual(self.trail.property("segmentCount"), 0)
+        self.assertVector(self.body.property("position"), (0, 0, 0))
+        self.window.hide()
 
     def test_height_readout_model_and_trail_use_local_zero(self):
         grid = self.window.findChild(QObject, "referenceGrid")

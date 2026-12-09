@@ -8,16 +8,56 @@ Item {
     property bool showTrail: true
     property bool overview: false
     readonly property bool fitTrail: overview && positionActive && showTrail && path.hasPoints
-    property vector3d offsetNeu: Qt.vector3d(0, 0, 0)
+    property int attitudeBlendMs: 0
+    property int positionBlendMs: 0
+    property vector3d displayedMetres: Qt.vector3d(0, 0, 0)
+    property bool moving: false
     property real originHeight: 0
     // The CAD mesh was baked at 0.155 scene units per millimetre.
     readonly property real unitsPerMetre: 155
     readonly property vector3d modelOffset: positionActive ?
-        sceneMetres(offsetNeu).times(unitsPerMetre) : Qt.vector3d(0, 0, 0)
+        displayedMetres.times(unitsPerMetre) : Qt.vector3d(0, 0, 0)
     function sceneMetres(neu) { return Qt.vector3d(neu.y, neu.z, -neu.x) }
-    function addTrailPoint(neu) { path.appendPoint(sceneMetres(neu)) }
-    function breakTrail() { path.breakLine() }
-    function clearTrail() { path.clearTrail() }
+    onDisplayedMetresChanged: if (moving) path.previewPoint(displayedMetres)
+    Vector3dAnimation {
+        id: move
+        target: scene
+        property: "displayedMetres"
+        onFinished: {
+            if (scene.moving) {
+                scene.moving = false
+                path.appendPoint(scene.displayedMetres)
+            }
+        }
+    }
+    function finishMove() {
+        if (!moving) return
+        moving = false
+        move.stop()
+        displayedMetres = move.to
+        path.appendPoint(displayedMetres)
+    }
+    function addTrailPoint(neu) {
+        finishMove()
+        const point = sceneMetres(neu)
+        if (positionActive && positionBlendMs > 0 && path.anchor !== null && point.minus(displayedMetres).length() > 0.0001) {
+            move.from = displayedMetres
+            move.to = point
+            move.duration = positionBlendMs
+            moving = true
+            move.start()
+        } else {
+            displayedMetres = point
+            path.appendPoint(point)
+        }
+    }
+    function breakTrail() { finishMove(); path.breakLine() }
+    function clearTrail() {
+        moving = false
+        move.stop()
+        displayedMetres = Qt.vector3d(0, 0, 0)
+        path.clearTrail()
+    }
     readonly property vector3d cameraFocus: {
         if (fitTrail) return path.minimum.plus(path.maximum).times(0.5 * unitsPerMetre)
         // Keep the camera still for small displacements and follow longer flights.
@@ -157,6 +197,10 @@ Item {
             objectName: "aircraftBody"
             position: scene.modelOffset
             rotation: scene.orientation
+            Behavior on rotation {
+                enabled: scene.attitudeBlendMs > 0
+                QuaternionAnimation { type: QuaternionAnimation.Slerp; duration: scene.attitudeBlendMs }
+            }
             Model {
                 source: "front.mesh"
                 materials: [PrincipledMaterial { baseColor: "#f0a15f"; roughness: 0.70 }]

@@ -59,6 +59,11 @@ Node {
         ++segmentCount
         if (segmentCount % 128 === 0) batch.vertices = []
     }
+    function previewPoint(p) {
+        if (anchor === null) return
+        tip = p
+        tipMesh.positions = strip(anchor, p)
+    }
     function appendPoint(p) {
         if (!hasPoints) {
             minimum = maximum = p
