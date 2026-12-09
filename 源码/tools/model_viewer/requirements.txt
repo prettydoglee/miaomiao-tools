@@ -1,0 +1,4 @@
+PySide6==6.8.3
+pymavlink==2.4.49
+pyulog==1.2.2
+rosbags==0.10.11

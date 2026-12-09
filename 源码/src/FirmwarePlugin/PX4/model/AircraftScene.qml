@@ -1,0 +1,183 @@
+import QtQuick
+import QtQuick3D
+
+Item {
+    id: scene
+    property quaternion orientation: Qt.quaternion(1, 0, 0, 0)
+    property bool positionActive: false
+    property bool showTrail: true
+    property bool overview: false
+    readonly property bool fitTrail: overview && positionActive && showTrail && path.hasPoints
+    property vector3d offsetNeu: Qt.vector3d(0, 0, 0)
+    property real originHeight: 0
+    // The CAD mesh was baked at 0.155 scene units per millimetre.
+    readonly property real unitsPerMetre: 155
+    readonly property vector3d modelOffset: positionActive ?
+        sceneMetres(offsetNeu).times(unitsPerMetre) : Qt.vector3d(0, 0, 0)
+    function sceneMetres(neu) { return Qt.vector3d(neu.y, neu.z, -neu.x) }
+    function addTrailPoint(neu) { path.appendPoint(sceneMetres(neu)) }
+    function breakTrail() { path.breakLine() }
+    function clearTrail() { path.clearTrail() }
+    readonly property vector3d cameraFocus: {
+        if (fitTrail) return path.minimum.plus(path.maximum).times(0.5 * unitsPerMetre)
+        // Keep the camera still for small displacements and follow longer flights.
+        const travel = modelOffset.length()
+        const margin = distance * 0.12
+        return travel > margin ? modelOffset.times((travel - margin) / travel) : Qt.vector3d(0, 0, 0)
+    }
+    readonly property real cameraDistance: {
+        if (!fitTrail) return positionActive ? distance * 1.55 : distance
+        const radius = path.maximum.minus(path.minimum).length() * unitsPerMetre / 2 + 137
+        const halfFov = Math.atan(Math.tan(21 * Math.PI / 180) * Math.min(1, width / Math.max(1, height)))
+        return radius / Math.sin(halfFov) * 1.10 * distance / 345
+    }
+    readonly property real gridStep: positionActive ? unitsPerMetre / 2 : 20
+    readonly property int gridX: Math.round(cameraFocus.x / gridStep)
+    readonly property int gridZ: Math.round(cameraFocus.z / gridStep)
+    property real azimuth: 138
+    property real elevation: 26
+    property real distance: 345
+
+    function setView(az, el) {
+        azimuth = az
+        elevation = el
+        distance = 345
+    }
+
+    View3D {
+        id: view
+        anchors.fill: parent
+        camera: eye
+        environment: SceneEnvironment {
+            backgroundMode: SceneEnvironment.Color
+            clearColor: "#14212a"
+            antialiasingMode: SceneEnvironment.MSAA
+            antialiasingQuality: SceneEnvironment.Medium
+        }
+        Node {
+            position: scene.cameraFocus
+            eulerRotation.y: scene.azimuth
+            Node {
+                eulerRotation.x: -scene.elevation
+                PerspectiveCamera {
+                    id: eye; z: scene.cameraDistance; clipNear: 1
+                    clipFar: Math.max(1600, scene.cameraDistance * 3); fieldOfView: 42
+                }
+            }
+        }
+        DirectionalLight { eulerRotation: Qt.vector3d(-52, -25, 0); brightness: 1.35; ambientColor: "#767e86" }
+        DirectionalLight { eulerRotation: Qt.vector3d(24, 145, 0); brightness: 0.65 }
+
+        DefaultMaterial { id: gridMat; lighting: DefaultMaterial.NoLighting; diffuseColor: scene.positionActive ? "#425963" : "#283944"; opacity: scene.positionActive ? 0.50 : 1 }
+        DefaultMaterial { id: northMat; lighting: DefaultMaterial.NoLighting; diffuseColor: "#568c88"; opacity: scene.positionActive ? 0.72 : 1 }
+        DefaultMaterial { id: eastMat; lighting: DefaultMaterial.NoLighting; diffuseColor: "#566e7b"; opacity: scene.positionActive ? 0.72 : 1 }
+        FlightTrail {
+            id: path
+            objectName: "flightTrail"
+            scale: Qt.vector3d(scene.unitsPerMetre, scene.unitsPerMetre, scene.unitsPerMetre)
+            visible: scene.showTrail && scene.positionActive
+        }
+        Node {
+            id: grid
+            objectName: "referenceGrid"
+            x: scene.gridX * scene.gridStep
+            z: scene.gridZ * scene.gridStep
+            y: scene.positionActive ? -scene.originHeight * scene.unitsPerMetre : -108
+            Repeater3D {
+                model: 17
+                delegate: Model {
+                    required property int index
+                    source: "#Cube"
+                    readonly property bool northAxis: scene.gridX + index === 8
+                    x: (index - 8) * scene.gridStep
+                    scale: Qt.vector3d(northAxis ? 0.008 : 0.004, 0.002, 16 * scene.gridStep / 100)
+                    materials: [northAxis ? northMat : gridMat]
+                }
+            }
+            Repeater3D {
+                model: 17
+                delegate: Model {
+                    required property int index
+                    source: "#Cube"
+                    readonly property bool eastAxis: scene.gridZ + index === 8
+                    z: (index - 8) * scene.gridStep
+                    scale: Qt.vector3d(16 * scene.gridStep / 100, 0.002, eastAxis ? 0.008 : 0.004)
+                    materials: [eastAxis ? eastMat : gridMat]
+                }
+            }
+        }
+        Node {
+            id: projection
+            readonly property real height: scene.modelOffset.y - grid.y
+            visible: scene.positionActive
+            x: scene.modelOffset.x
+            y: grid.y
+            z: scene.modelOffset.z
+            Model {
+                source: "#Cube"
+                visible: Math.abs(projection.height) > 1
+                y: projection.height / 2
+                scale: Qt.vector3d(0.011, Math.abs(projection.height) / 100, 0.011)
+                materials: [northMat]
+            }
+            Model {
+                source: "#Cylinder"
+                scale: Qt.vector3d(0.055, 0.005, 0.055)
+                materials: [northMat]
+            }
+        }
+        Node {
+            objectName: "aircraftBody"
+            position: scene.modelOffset
+            rotation: scene.orientation
+            Model {
+                source: "front.mesh"
+                materials: [PrincipledMaterial { baseColor: "#f0a15f"; roughness: 0.70 }]
+            }
+            Model {
+                source: "aft.mesh"
+                materials: [PrincipledMaterial { baseColor: "#c3d7dc"; roughness: 0.66 }]
+            }
+            Model {
+                source: "frame.mesh"
+                materials: [PrincipledMaterial { baseColor: "#8fa4af"; roughness: 0.60 }]
+            }
+        }
+    }
+
+    Item {
+        width: 78; height: 78
+        anchors { right: parent.right; bottom: parent.bottom; rightMargin: 20; bottomMargin: 42 }
+        Rectangle { anchors.fill: parent; radius: width / 2; color: "#182a34"; border.color: "#3c525e" }
+        Repeater {
+            model: ["N", "E", "S", "W"]
+            Text {
+                required property int index
+                required property string modelData
+                readonly property real bearing: (scene.azimuth + index * 90) * Math.PI / 180
+                x: 39 + 26 * Math.sin(bearing) - width / 2
+                y: 39 - 26 * Math.cos(bearing) - height / 2
+                text: modelData; font.pixelSize: 13; font.bold: index === 0
+                color: index === 0 ? "#76dfcb" : "#a3b7c0"
+            }
+        }
+        Rectangle { anchors.centerIn: parent; width: 4; height: 4; radius: 2; color: "#adc3ca" }
+    }
+    MouseArea {
+        anchors.fill: parent
+        property real lastX
+        property real lastY
+        onPressed: (e) => { lastX = e.x; lastY = e.y }
+        onPositionChanged: (e) => {
+            if (!pressed) return
+            scene.azimuth -= (e.x - lastX) * 0.45
+            scene.elevation = Math.max(-80, Math.min(90, scene.elevation + (e.y - lastY) * 0.45))
+            lastX = e.x
+            lastY = e.y
+        }
+        onWheel: (e) => {
+            scene.distance = Math.max(235, Math.min(620, scene.distance * Math.exp(-e.angleDelta.y / 1000)))
+            e.accepted = true
+        }
+    }
+}

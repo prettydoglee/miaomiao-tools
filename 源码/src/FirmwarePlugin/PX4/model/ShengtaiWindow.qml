@@ -1,0 +1,334 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtQuick.Window
+import QtQuick.Dialogs
+import QtCore
+
+Window {
+    id: win
+    title: "轨迹姿态3D回放"
+    width: 1000
+    height: 710
+    minimumWidth: 660
+    minimumHeight: 520
+    color: "#101a22"
+
+    property int vehicleId: 0
+    property string modeText: ""
+    property string armText: ""
+    property string inputName: ""
+    property string inputIssue: ""
+    property int requestedSystem: 0
+    readonly property bool replay: !!playback.active
+    readonly property url replayFile: replay ? playback.active.fileUrl : ""
+    readonly property bool replayEnded: playback.ended
+    readonly property bool recordedStatus: playback.statusTime > 0 && (playback.fileName.toLowerCase().endsWith(".ulg") ||
+                                            clockMs - playback.statusTime <= 4000)
+    readonly property int shownVehicle: replay ? playback.vehicleId : vehicleId
+    readonly property string shownMode: replay ? (recordedStatus ? playback.modeText : "") : modeText
+    readonly property string shownArm: replay ? (recordedStatus ? playback.armText : "") : armText
+    signal liveRequested()
+    function openReplay(url) { playback.open(url) }
+    function returnToLive() { playback.clear(); liveRequested() }
+    onClosing: playback.clear()
+    ModelLogPlayback {
+        id: playback
+        window: win
+        onErrorMessage: (detail) => { logError.informativeText = detail; logError.open() }
+    }
+    FileDialog {
+        id: logPicker
+        objectName: "logPicker"
+        title: "选择日志回放"
+        nameFilters: ["飞行日志 (*.tlog *.bag *.ulg)", "QGC 遥测日志 (*.tlog)", "鲁班猫 ROS bag (*.bag)", "X7 飞控日志 (*.ulg)"]
+        onAccepted: win.openReplay(selectedFile)
+    }
+    MessageDialog { id: logError; title: "日志回放"; text: "无法回放这个文件" }
+    property double lastSample: 0
+    property double lastQuaternion: 0
+    property double clockMs: 0
+    property bool quaternionSource: false
+    property real roll: NaN
+    property real pitch: NaN
+    property real heading: NaN
+    property var bodyRates: [NaN, NaN, NaN]
+    readonly property bool fresh: lastSample > 0 && clockMs - lastSample <= 2000 && !replayEnded && (replay || !inputIssue.length)
+    readonly property color accent: fresh ? (replay ? "#a5befb" : "#6bdbc0") : "#efb879"
+    readonly property string stateText: !replay && inputIssue.length ? inputIssue : replayEnded ? "回放结束" :
+        !lastSample ? "等待姿态" : !fresh ? "姿态中断 · 画面冻结" : replay ? "日志回放" : "姿态更新中"
+    property quaternion sceneRotation: Qt.quaternion(1, 0, 0, 0)
+
+    Settings {
+        id: features
+        category: "ShengtaiModel"
+        property bool showPosition: true
+        property bool showTrail: true
+    }
+    property alias showPosition: features.showPosition
+    property alias showTrail: features.showTrail
+    property var positionOrigin: null
+    property bool positionRebasePending: false
+    property vector3d localNeu: Qt.vector3d(0, 0, 0)
+    property vector3d offsetNeu: Qt.vector3d(0, 0, 0)
+    property double positionTime: 0
+    property bool positionValid: false
+    readonly property bool positionFresh: positionValid && (replay || !inputIssue.length) && clockMs - positionTime <= 2000
+    readonly property string positionStatus: !positionTime ? "等待位置数据" :
+        !positionValid ? "定位无效" : !positionFresh ? "位置中断" : ""
+
+    function resetModel() {
+        lastSample = 0
+        lastQuaternion = 0
+        sceneRotation = Qt.quaternion(1, 0, 0, 0)
+        roll = pitch = heading = NaN
+        bodyRates = [NaN, NaN, NaN]
+        positionOrigin = null
+        positionRebasePending = false
+        localNeu = Qt.vector3d(0, 0, 0)
+        offsetNeu = Qt.vector3d(0, 0, 0)
+        positionTime = 0
+        positionValid = false
+        modelScene.clearTrail()
+    }
+    function pushPosition(north, east, down) {
+        if (!replay) applyPosition(north, east, down, false, 0)
+    }
+    function applyPosition(north, east, down, resetOrigin, ageMs = 0) {
+        if (resetOrigin) positionRebasePending = true
+        clockMs = Date.now()
+        const sampleTime = clockMs - ageMs
+        if (positionTime && sampleTime - positionTime > 2000) modelScene.breakTrail()
+        positionTime = sampleTime
+        positionValid = Number.isFinite(north) && Number.isFinite(east) && Number.isFinite(down)
+        if (!positionValid) {
+            modelScene.breakTrail()
+            return
+        }
+        // Both live telemetry and log replay supply NED. The viewer displays height up.
+        const sample = Qt.vector3d(north, east, -down)
+        localNeu = sample
+        if (positionOrigin === null || positionRebasePending) {
+            modelScene.clearTrail()
+            positionOrigin = sample
+            positionRebasePending = false
+        }
+        offsetNeu = sample.minus(positionOrigin)
+        modelScene.addTrailPoint(offsetNeu)
+    }
+    function pushAttitude(w, x, y, z, p, q, r, fromQuaternion) {
+        if (!replay) applyAttitude(w, x, y, z, p, q, r, fromQuaternion)
+    }
+    function applyAttitude(w, x, y, z, p, q, r, fromQuaternion) {
+        const now = Date.now()
+        const norm = Math.hypot(w, x, y, z)
+        if (!isFinite(norm) || norm < 0.5 || norm > 1.5) return
+        if (!fromQuaternion && lastQuaternion > 0 && now - lastQuaternion < 1000) return
+        if (fromQuaternion) lastQuaternion = now
+        w /= norm; x /= norm; y /= norm; z /= norm
+        // Body FRD and world NED are both mapped to Qt (east, up, south).
+        sceneRotation = Qt.quaternion(w, y, -z, -x)
+        const sinPitch = Math.max(-1, Math.min(1, 2 * (w*y - z*x)))
+        const deg = 180 / Math.PI
+        pitch = Math.asin(sinPitch) * deg
+        const vertical = Math.abs(sinPitch) > 0.99995
+        roll = vertical ? NaN : Math.atan2(2*(w*x + y*z), 1-2*(x*x + y*y)) * deg
+        const yaw = Math.atan2(2*(w*z + x*y), 1-2*(y*y + z*z)) * deg
+        heading = vertical ? NaN : (yaw + 360) % 360
+        bodyRates = [p * deg, q * deg, r * deg]
+        quaternionSource = fromQuaternion
+        lastSample = now
+        clockMs = now
+    }
+    function number(value, angle) {
+        if ((!win.fresh && !win.replayEnded) || !isFinite(value)) return "—"
+        const rounded = Math.round(value * 10) / 10
+        return (angle && rounded === 360 ? 0 : rounded).toFixed(1)
+    }
+    Timer { interval: 200; repeat: true; running: win.visible && !win.replayEnded; onTriggered: win.clockMs = Date.now() }
+
+    component Caption: Text { color: "#a0b6c0"; font.pixelSize: 13 }
+    component ViewButton: Button {
+        id: viewButton
+        implicitHeight: 32
+        implicitWidth: 55
+        contentItem: Text {
+            text: viewButton.text; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+            color: "#d7e4e8"; font.pixelSize: 13
+        }
+        background: Rectangle {
+            color: viewButton.down ? "#39525f" : (viewButton.hovered ? "#2c424d" : "#1d303b")
+            radius: 4; border.color: "#435964"
+        }
+    }
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 78
+            color: "#101a22"
+            RowLayout {
+                anchors.fill: parent
+                anchors.margins: 18
+                spacing: 18
+                ColumnLayout {
+                    spacing: 2
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    Text { text: "轨迹姿态3D回放"; color: "#f1f5f6"; font.pixelSize: 24; font.bold: true }
+                    Caption {
+                        Layout.fillWidth: true; elide: Text.ElideMiddle
+                        text: (win.replay ? "日志回放  ·  " + playback.fileName : win.inputName) +
+                              (win.shownVehicle ? "  /  飞机 " + win.shownVehicle : "")
+                    }
+                }
+                Text { text: [win.shownMode, win.shownArm].filter(v => v.length).join("  ·  "); color: "#d3e0e5"; font.pixelSize: 15 }
+                RowLayout {
+                    spacing: 7
+                    Rectangle { width: 8; height: 8; radius: 4; color: win.accent }
+                    Text { text: win.stateText; color: win.accent; font.pixelSize: 14; font.bold: true }
+                }
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 18; Layout.rightMargin: 18; Layout.bottomMargin: 10
+            spacing: 8
+            ViewButton { objectName: "pickLog"; text: "选择日志回放"; implicitWidth: 106; onClicked: logPicker.open() }
+            ViewButton { objectName: "restartLog"; text: "重新播放"; implicitWidth: 78; visible: win.replay; onClicked: win.openReplay(win.replayFile) }
+            ViewButton { text: "返回实时"; implicitWidth: 78; visible: win.replay || !!playback.pending; onClicked: win.returnToLive() }
+            Caption {
+                Layout.fillWidth: true; elide: Text.ElideMiddle
+                text: playback.pending ? "正在读取  " + playback.pending.fileName : ""
+            }
+            ViewButton {
+                objectName: "featuresButton"
+                text: "功能 ▾"; implicitWidth: 70
+                onClicked: featureMenu.open()
+                Menu {
+                    id: featureMenu
+                    y: parent.height
+                    MenuItem {
+                        objectName: "showPositionItem"
+                        text: "显示 XYZ 位置"
+                        checkable: true
+                        checked: win.showPosition
+                        onTriggered: win.showPosition = checked
+                    }
+                    MenuItem {
+                        objectName: "showTrailItem"
+                        text: "显示实测航迹"
+                        enabled: win.showPosition
+                        checkable: true
+                        checked: win.showTrail
+                        onTriggered: win.showTrail = checked
+                    }
+                }
+            }
+        }
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            color: "#14212a"
+            AircraftScene {
+                id: modelScene
+                objectName: "aircraftScene"
+                anchors.fill: parent
+                orientation: win.sceneRotation
+                positionActive: win.showPosition && win.positionOrigin !== null
+                offsetNeu: win.offsetNeu
+                originHeight: win.positionOrigin === null ? 0 : win.positionOrigin.z
+                showTrail: win.showTrail
+            }
+            Row {
+                anchors { left: parent.left; top: parent.top; margins: 18 }
+                spacing: 7
+                Rectangle { width: 11; height: 4; radius: 2; color: "#efa365"; anchors.verticalCenter: parent.verticalCenter }
+                Caption { text: "前翼" }
+                Rectangle {
+                    visible: modelScene.positionActive && win.showTrail
+                    width: 14; height: 3; radius: 1; color: "#52e5bb"; anchors.verticalCenter: parent.verticalCenter
+                }
+                Caption { visible: modelScene.positionActive && win.showTrail; text: "实测航迹" }
+            }
+            Row {
+                anchors { right: parent.right; top: parent.top; margins: 14 }
+                spacing: 5
+                ViewButton {
+                    objectName: "trailOverview"
+                    visible: modelScene.positionActive && win.showTrail
+                    text: modelScene.overview ? "跟随飞机" : "航迹全览"
+                    implicitWidth: 80
+                    onClicked: { modelScene.overview = !modelScene.overview; modelScene.distance = 345 }
+                }
+                ViewButton { text: "斜视"; onClicked: modelScene.setView(138, 26) }
+                ViewButton { text: "俯视"; onClicked: modelScene.setView(0, 90) }
+                ViewButton { text: "侧视"; onClicked: modelScene.setView(90, 0) }
+            }
+            Caption {
+                anchors { left: parent.left; bottom: parent.bottom; margins: 16 }
+                text: !win.lastSample ? (win.shownMode.length ? "已收到心跳 · 等待飞控姿态" : "模型预览 · 尚未收到飞控姿态") :
+                      (win.fresh && !isFinite(win.heading) ? "机头接近垂直 · 滚转与航向无法独立读出" :
+                      (win.replay && playback.fileName.toLowerCase().endsWith(".ulg") ? "vehicle_attitude" :
+                       win.quaternionSource ? "ATTITUDE_QUATERNION" : "ATTITUDE"))
+            }
+            Caption {
+                anchors { right: parent.right; bottom: parent.bottom; margins: 16 }
+                text: "拖动旋转视角  ·  滚轮缩放"
+            }
+        }
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 42
+            color: "#192b35"
+            visible: win.showPosition
+            objectName: "positionReadout"
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 20; anchors.rightMargin: 20
+                spacing: 12
+                Caption { text: "局部位置 (m)" }
+                Repeater {
+                    model: ["X 北", "Y 东", "Z 上"]
+                    Text {
+                        required property int index
+                        required property string modelData
+                        Layout.fillWidth: true
+                        color: "#e3efef"; font.pixelSize: 15
+                        text: modelData + "  " + (win.positionFresh ?
+                              [win.localNeu.x, win.localNeu.y, win.localNeu.z][index].toFixed(2) : "—")
+                    }
+                }
+                Caption {
+                    text: win.positionStatus || "Z = 0 参考面 · 每格 0.5 m"
+                    color: win.positionStatus ? "#efb879" : "#a0b6c0"
+                }
+            }
+        }
+        Row {
+            id: metrics
+            Layout.fillWidth: true
+            Layout.margins: 20
+            spacing: 16
+            Repeater {
+                model: ["滚转", "俯仰", "航向"]
+                Column {
+                    required property int index
+                    required property string modelData
+                    width: (metrics.width - 2 * metrics.spacing) / 3
+                    spacing: 2
+                    Caption { text: modelData + " (°)" }
+                    Text {
+                        color: "#f0f6f7"; font.pixelSize: 31
+                        text: win.number([win.roll, win.pitch, win.heading][index], index === 2)
+                    }
+                    Caption {
+                        text: ["机体 p", "机体 q", "机体 r"][index] + "   " + win.number(win.bodyRates[index], false) + " °/s"
+                    }
+                }
+            }
+        }
+    }
+}
